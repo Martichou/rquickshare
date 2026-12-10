@@ -81,7 +81,7 @@
 							<div class="flex flex-row justify-end gap-4 mt-1">
 								<p
 									v-if="item.destination || (item.text_type === 'Url' && item.text_payload)"
-									@click.stop="openUrl(item.destination ?? item.text_payload!)"
+									@click.stop="openDestination(item)"
 									class="btn px-3 rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
 									Open
 								</p>
@@ -365,6 +365,15 @@ export default {
 				this.toastStore.addToast("Unknown error while copying text", ToastType.Error);
 				console.error("Error copying text", e);
 			}
+		},
+		openDestination: async function (item: DisplayedItem) {
+			// For a file transfer `destination` is only the download folder and
+			// `files` holds the bare filenames, so open the first received file
+			// inside it. A text transfer has no files and opens its payload.
+			const target = item.files?.length && item.destination
+				? `${item.destination}/${item.files[0]}`
+				: item.destination ?? item.text_payload!;
+			await this.openUrl(target);
 		},
 		openUrl: async function(url: string) {
 			try {
