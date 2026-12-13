@@ -28,6 +28,7 @@ use crate::store::{
 };
 
 mod cmds;
+mod i18n;
 mod logger;
 mod notification;
 mod store;
@@ -69,6 +70,7 @@ async fn main() -> Result<(), anyhow::Error> {
             cmds::get_hostname,
             cmds::send_payload,
             cmds::send_to_rs,
+            set_language,
         ])
         .setup(|app| {
             // Setting up logging inside file for the app
@@ -325,4 +327,9 @@ fn kill_app(app_handle: &AppHandle) {
     });
 
     app_handle.exit(-1);
+}
+
+#[tauri::command]
+fn set_language(language: String) {
+    i18n::set_language(language);
 }

@@ -153,9 +153,28 @@ If you see that the process is still running, it's because the app is not closed
 
 If you want to **really** close the app when clicking on the close button, you can change that inside the app by clicking on the three dots and then "Stop app on close".
 
-### My firewall is blocking the connection
+### My device appears on the phone, but sending fails
 
-In this case, you may want to configure a static port to allow it in your firewall. You can do so by modifying the config file as follow:
+That usually means discovery works (mDNS is allowed) but the incoming transfer is blocked by a firewall. The receiver listens on a random port by default, so a firewall cannot know it in advance.
+
+Fix it in two steps:
+
+1. Set a fixed port: open **Settings → Port** in the app and pick a port (for example `37047`). `0` means automatic. Restart the app after changing it.
+2. Allow that port in the firewall, for your local network only:
+
+```bash
+# ufw (Ubuntu/Debian/Arch with ufw)
+sudo ufw allow from 192.168.0.0/16 to any port 37047 proto tcp
+sudo ufw allow from 10.0.0.0/8 to any port 37047 proto tcp
+
+# firewalld (Fedora, some Arch setups)
+sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="192.168.0.0/16" port port="37047" protocol="tcp" accept'
+sudo firewall-cmd --reload
+```
+
+On KDE, `ufw` may also be manageable from the *Firewall* module in System Settings.
+
+You can also edit the config file directly (the same `port` key the Settings field writes):
 
 ```bash
 # linux

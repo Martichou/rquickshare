@@ -2,6 +2,7 @@
 import { utils } from '../vue_lib';
 import { PropType } from 'vue';
 import { TauriVM } from '../vue_lib/helper/ParamsHelper';
+import { availableLocales, t } from '../vue_lib/i18n';
 
 const props = defineProps({
 	vm: {
@@ -14,7 +15,7 @@ const emit = defineEmits(['close']);
 
 function openDownloadPicker() {
 	props.vm.dialogOpen({
-		title: "Select the destination for files",
+		title: t('settings.destination'),
 		directory: true,
 		multiple: false,
 	}).then(async (el) => {
@@ -32,36 +33,51 @@ function openDownloadPicker() {
 		<div class="bg-white rounded-xl shadow-xl p-4 w-[24rem]">
 			<div class="flex flex-row justify-between items-center">
 				<h3 class="font-medium text-xl">
-					Settings
+					{{ t('settings.title') }}
 				</h3>
 				<div class="btn px-3 rounded-xl active:scale-95 transition duration-150 ease-in-out" @click="emit('close')">
-					Close
+					{{ t('settings.close') }}
 				</div>
 			</div>
 			<div class="py-4 flex flex-col">
 				<div class="form-control hover:bg-gray-500 hover:bg-opacity-10 rounded-xl p-3">
 					<label class="cursor-pointer flex flex-row justify-between items-center" @click="utils.setAutoStart(vm, !vm.autostart)">
-						<span class="label-text">Start on boot</span>
+						<span class="label-text">{{ t('settings.autostart') }}</span>
 						<input type="checkbox" :checked="vm.autostart" class="checkbox focus:outline-none">
 					</label>
 				</div>
 				<div class="form-control hover:bg-gray-500 hover:bg-opacity-10 rounded-xl p-3">
 					<label class="cursor-pointer flex flex-row justify-between items-center" @click="utils.setRealClose(vm, !vm.realclose)">
-						<span class="label-text">Keep running on close</span>
+						<span class="label-text">{{ t('settings.realclose') }}</span>
 						<input type="checkbox" :checked="!vm.realclose" class="checkbox focus:outline-none">
 					</label>
 				</div>
 				<div class="form-control hover:bg-gray-500 hover:bg-opacity-10 rounded-xl p-3">
 					<label class="cursor-pointer flex flex-row justify-between items-center" @click="utils.setStartMinimized(vm, !vm.startminimized)">
-						<span class="label-text">Start minimized</span>
+						<span class="label-text">{{ t('settings.startminimized') }}</span>
 						<input type="checkbox" :checked="vm.startminimized" class="checkbox focus:outline-none">
 					</label>
 				</div>
 				<div class="form-control hover:bg-gray-500 hover:bg-opacity-10 rounded-xl p-3">
+					<label class="flex flex-col items-start">
+						<span class="label-text">{{ t('settings.port') }}</span>
+						<input type="number" min="0" max="65535" class="mt-1 bg-transparent border border-gray-400 rounded-lg px-2 py-1 text-sm w-28" :value="vm.port" @change="utils.setPort(vm, Number(($event.target as HTMLInputElement).value))">
+						<span class="text-xs mt-1 opacity-70">{{ t('settings.portHint') }}</span>
+					</label>
+				</div>
+				<div class="form-control hover:bg-gray-500 hover:bg-opacity-10 rounded-xl p-3">
+					<label class="flex flex-row justify-between items-center">
+						<span class="label-text">{{ t('settings.language') }}</span>
+						<select class="bg-transparent border border-gray-400 rounded-lg px-2 py-1 text-sm" :value="vm.language" @change="utils.setLanguage(vm, ($event.target as HTMLSelectElement).value)">
+							<option v-for="lang in availableLocales" :key="lang.value" :value="lang.value">{{ lang.label }}</option>
+						</select>
+					</label>
+				</div>
+				<div class="form-control hover:bg-gray-500 hover:bg-opacity-10 rounded-xl p-3">
 					<label class="cursor-pointer flex flex-col items-start" @click="openDownloadPicker()">
-						<span class="">Change download folder</span>
+						<span class="">{{ t('settings.downloadFolder') }}</span>
 						<span class="overflow-hidden whitespace-nowrap text-ellipsis text-xs max-w-80">
-							> {{ vm.downloadPath ?? 'OS User\'s download folder' }}
+							> {{ vm.downloadPath ?? t('settings.downloadFolderDefault') }}
 						</span>
 					</label>
 				</div>
