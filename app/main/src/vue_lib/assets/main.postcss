@@ -220,3 +220,35 @@ body,
 .error circle.bg, .error circle.fg {
     @apply !stroke-red-400
 }
+
+.dark {
+	color-scheme: dark;
+}
+
+.dark .status-indicator .circle-main {
+	background: #4ade80
+}
+
+.dark .status-indicator .circle-secondary {
+	background: rgba(74, 222, 128, .15)
+}
+
+.dark .status-indicator .circle-tertiary {
+	background: rgba(74, 222, 128, .5)
+}
+
+.dark .circular-progress circle.bg {
+	stroke: #3f3f46;
+}
+
+.dark .circular-progress circle.fg {
+	stroke: #4ade80;
+}
+
+.dark .checkbox {
+	border-color: rgba(255, 255, 255, .3);
+}
+
+.dark svg:not(.circular-progress) {
+	fill: currentColor;
+}

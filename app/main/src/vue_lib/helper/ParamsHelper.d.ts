@@ -26,6 +26,9 @@ export interface TauriVM {
     downloadPath: string | undefined;
     hostname: string | undefined;
     settingsOpen: boolean;
+    language: string;
+    port: number;
+    theme: string;
     new_version: string | null;
     enable: () => Promise<void>;
     disable: () => Promise<void>;
