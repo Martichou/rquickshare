@@ -1,5 +1,5 @@
 <template>
-	<div class="flex flex-col w-full h-full bg-green-50 max-w-full max-h-full overflow-hidden">
+	<div class="flex flex-col w-full h-full bg-neutral-950 text-neutral-100 max-w-full max-h-full overflow-hidden">
 		<ToastNotification />
 		<SettingsModal :vm="vm" @close="settingsOpen = false" />
 
@@ -8,11 +8,11 @@
 		<div class="flex-1 flex flex-row">
 			<SideMenu :vm="vm" @invert-visibility="invertVisibility(vm)" @clear-sending="clearSending(vm)" />
 
-			<div class="flex-1 flex flex-col bg-white w-full max-w-full min-w-0 min-h-full rounded-tl-[3rem] p-12 h-1 overflow-y-scroll">
+			<div class="flex-1 flex flex-col bg-neutral-900 text-neutral-100 w-full max-w-full min-w-0 min-h-full rounded-tl-[3rem] p-12 h-1 overflow-y-scroll">
 				<ContentStatus :vm="vm" @outbound-payload="(el: OutboundPayload) => outboundPayload = el" @discovery-running="discoveryRunning = true;" />
 
 				<div
-					v-for="item in displayedItems" :key="item.id" class="w-full rounded-3xl flex flex-row gap-6 p-4 mb-4 bg-green-100"
+					v-for="item in displayedItems" :key="item.id" class="w-full rounded-3xl flex flex-row gap-6 p-4 mb-4 bg-neutral-800"
 					:class="{'cursor-pointer': item.endpoint}" @click="item.endpoint && sendInfo(vm, item.id)">
 					<!-- Loader and image of the device type & pin_code -->
 					<ItemSide :item="item" />
@@ -25,28 +25,28 @@
 
 						<div v-if="item.state === 'WaitingForUserConsent'" class="flex-1 flex flex-col justify-between">
 							<p class="mt-4">
-								Wants to share {{ item.files?.join(', ') ?? item.text_description ?? 'some file(s).' }}
+								Quer compartilhar {{ item.files?.join(', ') ?? item.text_description ?? 'algum(ns) arquivo(s).' }}
 							</p>
 							<div class="flex flex-row justify-end gap-4 mt-1">
 								<p
 									@click.stop="sendCmd(vm, item.id, 'AcceptTransfer')" class="btn px-3
 									rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
-									Accept
+									Aceitar
 								</p>
 								<p
 									@click.stop="sendCmd(vm, item.id, 'RejectTransfer')" class="btn px-3
 									rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
-									Decline
+									Recusar
 								</p>
 							</div>
 						</div>
 
 						<div v-else-if="['SentIntroduction', 'SendingFiles', 'ReceivingFiles'].includes(item.state ?? 'Initial')">
 							<p class="mt-2" v-if="['SentIntroduction', 'SendingFiles'].includes(item.state ?? 'Initial')">
-								Sending...
+								Enviando...
 							</p>
 							<p class="mt-2" v-else>
-								Receiving...
+								Recebendo...
 							</p>
 							<p v-for="f in item.files ?? []" :key="f" class="overflow-hidden whitespace-nowrap text-ellipsis">
 								{{ f }}
@@ -55,14 +55,14 @@
 								<p
 									@click.stop="sendCmd(vm, item.id, 'CancelTransfer')" class="btn px-3
 									rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
-									Cancel
+									Cancelar
 								</p>
 							</div>
 						</div>
 
 						<div v-else-if="item.state === 'Finished'">
 							<p class="mt-2">
-								Received <span v-if="item.text_type">text</span>
+								{{ item.text_type ? 'Texto recebido' : 'Recebido' }}
 							</p>
 
 							<!-- If files -->
@@ -70,7 +70,7 @@
 								{{ f }}
 							</p>
 							<p v-if="item.files" class="mt-2 overflow-hidden whitespace-nowrap text-ellipsis">
-								<span v-if="item.files">Saved to </span>{{ item.destination }}
+								<span v-if="item.files">Salvo em </span>{{ item.destination }}
 							</p>
 
 							<!-- If text -->
@@ -83,57 +83,49 @@
 									v-if="item.destination || (item.text_type === 'Url' && item.text_payload)"
 									@click.stop="openUrl(item.destination ?? item.text_payload!)"
 									class="btn px-3 rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
-									Open
+									Abrir
 								</p>
 								<p
 									v-if="item.text_type && item.text_payload" @click.stop="writeToClipboard(item.text_payload)"
 									class="btn px-3 rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
-									Copy
+									Copiar
 								</p>
 								<p
 									@click.stop="removeRequest(vm, item.id)"
-									class="btn px-3 rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
-									Clear
-								</p>
+									class="btn px-3 rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">Limpar</p>
 							</div>
 						</div>
 
 						<div v-else-if="item.state === 'Cancelled'">
 							<p class="mt-2">
-								Transfer cancelled
+								Transferência cancelada
 							</p>
 							<div class="flex flex-row justify-end gap-4 mt-1">
 								<p
 									@click.stop="removeRequest(vm, item.id)" class="btn px-3
-									rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
-									Clear
-								</p>
+									rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">Limpar</p>
 							</div>
 						</div>
 
 						<div v-else-if="item.state === 'Rejected'">
 							<p class="mt-2">
-								Transfer rejected
+								Transferência recusada
 							</p>
 							<div class="flex flex-row justify-end gap-4 mt-1">
 								<p
 									@click.stop="removeRequest(vm, item.id)" class="btn px-3
-									rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
-									Clear
-								</p>
+									rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">Limpar</p>
 							</div>
 						</div>
 
 						<div v-else-if="item.state === 'Disconnected'">
 							<p class="mt-2">
-								Unexpected disconnection
+								Conexão perdida
 							</p>
 							<div class="flex flex-row justify-end gap-4 mt-1">
 								<p
 									@click.stop="removeRequest(vm, item.id)" class="btn px-3
-									rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">
-									Clear
-								</p>
+									rounded-xl active:scale-95 transition duration-150 ease-in-out shadow-none">Limpar</p>
 							</div>
 						</div>
 					</div>
@@ -360,9 +352,9 @@ export default {
 		writeToClipboard: async function(text: string) {
 			try {
 				await writeText(text);
-				this.toastStore.addToast("Copied to clipboard", ToastType.Success);
+				this.toastStore.addToast("Copiado para a área de transferência", ToastType.Success);
 			} catch (e) {
-				this.toastStore.addToast("Unknown error while copying text", ToastType.Error);
+				this.toastStore.addToast("Erro desconhecido ao copiar o texto", ToastType.Error);
 				console.error("Error copying text", e);
 			}
 		},
@@ -370,7 +362,7 @@ export default {
 			try {
 				await open(url);
 			} catch (e) {
-				this.toastStore.addToast("Error opening URL, it may not be a valid URI", ToastType.Error);
+				this.toastStore.addToast("Erro ao abrir o link; pode não ser um endereço válido", ToastType.Error);
 				console.error("Error opening URL", e);
 			}
 		},

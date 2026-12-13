@@ -17,14 +17,14 @@ const pluralize = (n: number, s: string) => n === 1 ? s : `${s}s`;
 <template>
 	<div class="w-72 p-3" v-if="props.vm.outboundPayload === undefined">
 		<p class="mt-4 mb-2 pt-3 px-3">
-			Visibility state
+			Visibilidade
 		</p>
 		<h4
 			tabindex="0" role="button" class="btn font-medium flex flex-row !justify-between w-full
             items-center rounded-xl active:scale-95 transition duration-150 ease-in-out p-3" @click="emits('invertVisibility')">
-			<span v-if="props.vm.visibility === 'Visible'">Always visible</span>
-			<span v-else-if="props.vm.visibility === 'Invisible'">Hidden from everyone</span>
-			<span v-else>Temporarily visible</span>
+			<span v-if="props.vm.visibility === 'Visible'">Sempre visível</span>
+			<span v-else-if="props.vm.visibility === 'Invisible'">Oculto para todos</span>
+			<span v-else>Visível temporariamente</span>
 
 			<svg
 				xmlns="http://www.w3.org/2000/svg" height="24" viewBox="0 -960 960 960" width="24"
@@ -34,28 +34,28 @@ const pluralize = (n: number, s: string) => n === 1 ? s : `${s}s`;
 		</h4>
 		<p class="text-xs mt-2 pb-3 px-3">
 			<span v-if="props.vm.visibility === 'Visible'">
-				Nearby devices can share files with you, but you'll always be
-				notified and have to approve each transfer before receiving it.
+				Dispositivos próximos podem enviar arquivos para você, mas você será
+				avisado e precisará aprovar cada transferência antes de recebê-la.
 			</span>
 			<span v-else-if="props.vm.visibility === 'Invisible'">
-				No one can see your device at the moment. However, keep in mind that if another
-				device has saved yours before, it might still attempt to start a transfer with you.
+				Ninguém consegue ver seu dispositivo agora. No entanto, se outro
+				aparelho já tiver salvo o seu antes, ele ainda pode tentar iniciar uma transferência.
 				<br>
 				<br>
-				You will get a notification when someone nearby is sharing
-				giving you the ability to become visible for 1 minute.
+				Você receberá uma notificação quando alguém por perto estiver compartilhando,
+				com a opção de ficar visível por 1 minuto.
 			</span>
 			<span v-else>
-				You are temporarily visible to everyone.
+				Você está visível para todos temporariamente.
 			</span>
 		</p>
 	</div>
 	<div class="w-72 p-6 flex flex-col justify-between" v-else>
 		<div>
 			<p class="mt-4 mb-2">
-				Sharing {{ props.vm.outboundPayload.Files.length }} {{ pluralize(props.vm.outboundPayload.Files.length, "file") }}
+				Compartilhando {{ props.vm.outboundPayload.Files.length }} {{ pluralize(props.vm.outboundPayload.Files.length, "arquivo") }}
 			</p>
-			<div class="bg-white w-32 h-32 rounded-2xl mb-2 flex justify-center items-center">
+			<div class="bg-neutral-800 w-32 h-32 rounded-2xl mb-2 flex justify-center items-center">
 				<svg
 					xmlns="http://www.w3.org/2000/svg" height="24" viewBox="0 -960 960 960" width="24"
 					class="w-8 h-8">
@@ -68,15 +68,15 @@ const pluralize = (n: number, s: string) => n === 1 ? s : `${s}s`;
 			</p>
 
 			<p class="text-xs mt-3">
-				Make sure both devices are unlocked, close together, and have bluetooth turned on. Device you're sharing with need
-				Quick Share turned on and visible to you.
+				Deixe os dois aparelhos desbloqueados, próximos e com o Bluetooth ligado. O aparelho de destino precisa estar com o
+				Quick Share ativado e visível para você.
 			</p>
 		</div>
 
 		<p
 			@click="emits('clearSending')"
 			class="btn px-3 rounded-xl active:scale-95 transition duration-150 ease-in-out w-fit">
-			Cancel
+			Cancelar
 		</p>
 	</div>
 </template>

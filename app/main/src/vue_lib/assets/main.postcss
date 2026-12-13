@@ -19,6 +19,9 @@ html,
 body,
 #app {
     font-family: 'Montserrat', sans-serif;
+	background-color: #0a0a0a;
+	color: #e5e5e5;
+	color-scheme: dark;
 	outline: 1px solid transparent;
 	-webkit-backface-visibility: hidden;
 	transform: translateZ(0);
@@ -66,7 +69,7 @@ body,
 
 .status-indicator .circle-main {
     z-index: 3;
-    background: #000
+    background: #4ade80
 }
 
 .status-indicator .circle-main.circle--animated {
@@ -75,7 +78,7 @@ body,
 
 .status-indicator .circle-secondary {
     z-index: 2;
-    background: rgba(0, 0, 0, .1)
+    background: rgba(74, 222, 128, .15)
 }
 
 .status-indicator .circle-secondary.circle--animated {
@@ -84,7 +87,7 @@ body,
 
 .status-indicator .circle-tertiary {
     z-index: 1;
-    background: rgba(0, 0, 0, .6);
+    background: rgba(74, 222, 128, .5);
     opacity: 1
 }
 
@@ -97,15 +100,15 @@ body,
 }
 
 .status-indicator--success .circle-main {
-	@apply bg-black
+	@apply bg-green-400
 }
 
 .status-indicator--success .circle-secondary {
-	@apply bg-black bg-opacity-10
+	@apply bg-green-400 bg-opacity-20
 }
 
 .status-indicator--success .circle-tertiary {
-	@apply bg-black bg-opacity-40
+	@apply bg-green-400 bg-opacity-50
 }
 
 @keyframes pulsate-tertiary {
@@ -183,7 +186,7 @@ body,
 }
 
 .checkbox:checked, .checkbox[checked=true], .checkbox[aria-checked=true] {
-	@apply bg-green-200 border-green-200 text-black;
+	@apply bg-green-500 border-green-500 text-black;
 }
 
 .circular-progress {
@@ -205,7 +208,7 @@ body,
 }
 
 .circular-progress circle.bg {
-  	stroke: #ddd;
+  	stroke: #3f3f46;
 }
 
 .circular-progress circle.fg {
@@ -214,7 +217,7 @@ body,
 	stroke-dasharray: var(--dash) calc(var(--circumference) - var(--dash));
 	transition: stroke-dasharray 0.3s linear 0s;
 
-	@apply stroke-black
+	@apply stroke-green-400
 }
 
 .error circle.bg, .error circle.fg {

@@ -15,7 +15,7 @@ function _displayedItems(vm: TauriVM): Array<DisplayedItem> {
 
 		ndisplayed.push({
 			id: el.id,
-			name: el.name ?? 'Unknown',
+			name: el.name ?? 'Desconhecido',
 			deviceType: el.rtype ?? 'Unknown',
 			endpoint: true,
 		})
