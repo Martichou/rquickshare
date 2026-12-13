@@ -1,7 +1,8 @@
 import { Visibility } from '@martichou/core_lib/bindings/Visibility';
 import { TauriVM } from './helper/ParamsHelper';
-import { autostartKey, DisplayedItem, downloadPathKey, languageKey, numberToVisibility, portKey, realcloseKey, startminimizedKey, stateToDisplay, visibilityKey, visibilityToNumber } from './types';
+import { autostartKey, DisplayedItem, downloadPathKey, languageKey, numberToVisibility, portKey, realcloseKey, startminimizedKey, stateToDisplay, themeKey, visibilityKey, visibilityToNumber } from './types';
 import { isLocale, locale, Locale, t } from './i18n';
+import { applyTheme, isTheme, Theme } from './theme';
 import { SendInfo } from '@martichou/core_lib/bindings/SendInfo';
 import { ChannelMessage } from '@martichou/core_lib/bindings/ChannelMessage';
 import { ChannelAction } from '@martichou/core_lib';
@@ -196,6 +197,20 @@ async function getPort(vm: TauriVM) {
 	vm.port = (await vm.store.get(portKey) as number | undefined) ?? 0;
 }
 
+async function setTheme(vm: TauriVM, value: Theme | string) {
+	if (!isTheme(value)) return;
+	applyTheme(value);
+	await vm.store.set(themeKey, value);
+	await vm.store.save();
+	vm.theme = value;
+}
+
+async function getTheme(vm: TauriVM) {
+	const saved = await vm.store.get(themeKey);
+	applyTheme(isTheme(saved) ? saved : 'system');
+	vm.theme = isTheme(saved) ? saved : 'system';
+}
+
 async function getDownloadPath(vm: TauriVM) {
 	vm.downloadPath = await vm.store.get(downloadPathKey) ?? undefined;
 }
@@ -241,6 +256,8 @@ export const utils = {
 	getStartMinimized,
 	setLanguage,
 	setPort,
-	getPort
+	getPort,
+	setTheme,
+	getTheme
 };
 export type UtilsType = typeof utils;

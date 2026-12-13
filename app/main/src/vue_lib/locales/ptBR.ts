@@ -55,6 +55,11 @@ export default {
 	'toast.copyError': 'Erro desconhecido ao copiar o texto',
 	'toast.openUrlError': 'Erro ao abrir o link; pode não ser um endereço válido',
 
+	'theme.system': 'Sistema',
+	'theme.light': 'Claro',
+	'theme.dark': 'Escuro',
+	'settings.theme': 'Tema',
+
 	'common.unknown': 'Desconhecido',
 
 	'notif.request': '{name} quer iniciar uma transferência',

@@ -55,6 +55,11 @@ export default {
 	'toast.copyError': 'Unknown error while copying text',
 	'toast.openUrlError': 'Error opening URL, it may not be a valid URI',
 
+	'theme.system': 'System',
+	'theme.light': 'Light',
+	'theme.dark': 'Dark',
+	'settings.theme': 'Theme',
+
 	'common.unknown': 'Unknown',
 
 	'notif.request': '{name} want to initiate a transfer',

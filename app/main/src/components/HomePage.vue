@@ -1,5 +1,5 @@
 <template>
-	<div class="flex flex-col w-full h-full bg-green-50 max-w-full max-h-full overflow-hidden">
+	<div class="flex flex-col w-full h-full bg-green-50 dark:bg-neutral-950 dark:text-neutral-100 max-w-full max-h-full overflow-hidden">
 		<ToastNotification />
 		<SettingsModal :vm="vm" @close="settingsOpen = false" />
 
@@ -8,11 +8,11 @@
 		<div class="flex-1 flex flex-row">
 			<SideMenu :vm="vm" @invert-visibility="invertVisibility(vm)" @clear-sending="clearSending(vm)" />
 
-			<div class="flex-1 flex flex-col bg-white w-full max-w-full min-w-0 min-h-full rounded-tl-[3rem] p-12 h-1 overflow-y-scroll">
+			<div class="flex-1 flex flex-col bg-white dark:bg-neutral-900 w-full max-w-full min-w-0 min-h-full rounded-tl-[3rem] p-12 h-1 overflow-y-scroll">
 				<ContentStatus :vm="vm" @outbound-payload="(el: OutboundPayload) => outboundPayload = el" @discovery-running="discoveryRunning = true;" />
 
 				<div
-					v-for="item in displayedItems" :key="item.id" class="w-full rounded-3xl flex flex-row gap-6 p-4 mb-4 bg-green-100"
+					v-for="item in displayedItems" :key="item.id" class="w-full rounded-3xl flex flex-row gap-6 p-4 mb-4 bg-green-100 dark:bg-neutral-800"
 					:class="{'cursor-pointer': item.endpoint}" @click="item.endpoint && sendInfo(vm, item.id)">
 					<!-- Loader and image of the device type & pin_code -->
 					<ItemSide :item="item" />
@@ -230,6 +230,7 @@ export default {
 			hostname: ref<string>(),
 			language: ref<Locale>('en'),
 			port: ref<number>(0),
+			theme: ref<string>('system'),
 
 			settingsOpen: ref<boolean>(false),
 
@@ -257,6 +258,7 @@ export default {
 			const savedLanguage = await this.store.get(languageKey);
 			await this.setLanguage(this, isLocale(savedLanguage) ? savedLanguage : detectLocale());
 			await this.getPort(this);
+			await this.getTheme(this);
 
 			// Check permission for notification
 			let permissionGranted = await isPermissionGranted();

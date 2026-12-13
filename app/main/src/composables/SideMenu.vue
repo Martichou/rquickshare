@@ -49,7 +49,7 @@ const emits = defineEmits(['invertVisibility', 'clearSending']);
 			<p class="mt-4 mb-2">
 				{{ t(props.vm.outboundPayload.Files.length === 1 ? 'send.sharingOne' : 'send.sharingOther', { count: props.vm.outboundPayload.Files.length }) }}
 			</p>
-			<div class="bg-white w-32 h-32 rounded-2xl mb-2 flex justify-center items-center">
+			<div class="bg-white dark:bg-neutral-800 w-32 h-32 rounded-2xl mb-2 flex justify-center items-center">
 				<svg
 					xmlns="http://www.w3.org/2000/svg" height="24" viewBox="0 -960 960 960" width="24"
 					class="w-8 h-8">
