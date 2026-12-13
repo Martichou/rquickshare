@@ -1,6 +1,7 @@
 import { Visibility } from '@martichou/core_lib/bindings/Visibility';
 import { TauriVM } from './helper/ParamsHelper';
-import { autostartKey, DisplayedItem, downloadPathKey, numberToVisibility, realcloseKey, startminimizedKey, stateToDisplay, visibilityKey, visibilityToNumber } from './types';
+import { autostartKey, DisplayedItem, downloadPathKey, languageKey, numberToVisibility, portKey, realcloseKey, startminimizedKey, stateToDisplay, visibilityKey, visibilityToNumber } from './types';
+import { isLocale, locale, Locale, t } from './i18n';
 import { SendInfo } from '@martichou/core_lib/bindings/SendInfo';
 import { ChannelMessage } from '@martichou/core_lib/bindings/ChannelMessage';
 import { ChannelAction } from '@martichou/core_lib';
@@ -15,7 +16,7 @@ function _displayedItems(vm: TauriVM): Array<DisplayedItem> {
 
 		ndisplayed.push({
 			id: el.id,
-			name: el.name ?? 'Unknown',
+			name: el.name ?? t('common.unknown'),
 			deviceType: el.rtype ?? 'Unknown',
 			endpoint: true,
 		})
@@ -25,7 +26,7 @@ function _displayedItems(vm: TauriVM): Array<DisplayedItem> {
 		const idx = ndisplayed.findIndex((nel) => el.id == nel.id);
 		const elem: DisplayedItem = {
 			id: el.id,
-			name: el.meta?.source?.name ?? 'Unknown',
+			name: el.meta?.source?.name ?? t('common.unknown'),
 			deviceType: el.meta?.source?.device_type ?? 'Unknown',
 			endpoint: false,
 
@@ -176,6 +177,25 @@ async function setDownloadPath(vm: TauriVM, dest: string) {
 	vm.downloadPath = dest;
 }
 
+async function setLanguage(vm: TauriVM, language: Locale | string) {
+	if (!isLocale(language)) return;
+	locale.value = language;
+	await vm.invoke('set_language', { language });
+	await vm.store.set(languageKey, language);
+	await vm.store.save();
+	vm.language = language;
+}
+
+async function setPort(vm: TauriVM, port: number) {
+	await vm.store.set(portKey, port);
+	await vm.store.save();
+	vm.port = port;
+}
+
+async function getPort(vm: TauriVM) {
+	vm.port = (await vm.store.get(portKey) as number | undefined) ?? 0;
+}
+
 async function getDownloadPath(vm: TauriVM) {
 	vm.downloadPath = await vm.store.get(downloadPathKey) ?? undefined;
 }
@@ -218,6 +238,9 @@ export const utils = {
 	getDownloadPath,
 	getLatestVersion,
 	setStartMinimized,
-	getStartMinimized
+	getStartMinimized,
+	setLanguage,
+	setPort,
+	getPort
 };
 export type UtilsType = typeof utils;

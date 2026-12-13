@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { PropType } from 'vue';
 import { TauriVM } from '../vue_lib/helper/ParamsHelper';
+import { t } from '../vue_lib/i18n';
 
 defineProps({
 	vm: {
@@ -21,7 +22,7 @@ const emit = defineEmits(['openSettings']);
 		<!-- Header, Pc name left and options right -->
 		<div>
 			<h4 class="text-md">
-				Device name
+				{{ t('device.name') }}
 			</h4>
 			<h2 class="text-2xl font-medium">
 				{{ vm.hostname }}
@@ -32,7 +33,7 @@ const emit = defineEmits(['openSettings']);
 				class="flex items-center gap-2 text-sm transition duration-150 ease-in-out"
 				:class="{'btn active:scale-95': vm.new_version}"
 				@click="vm.new_version && openUrl('https://github.com/Martichou/rquickshare/releases/latest')">
-				<span v-if="vm.new_version">Update available</span>
+				<span v-if="vm.new_version">{{ t('device.updateAvailable') }}</span>
 				<p>
 					v{{ vm.version }}
 				</p>

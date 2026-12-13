@@ -13,12 +13,13 @@ use tauri_plugin_notification::NotificationExt;
 
 #[cfg(target_os = "linux")]
 use crate::cmds;
+use crate::i18n;
 
 pub fn send_request_notification(name: String, id: String, app_handle: &AppHandle) {
     // Is not used in macos, get rid of warning
     let _ = id;
 
-    let body = format!("{name} want to initiate a transfer");
+    let body = i18n::transfer_request(&name);
 
     #[cfg(not(target_os = "linux"))]
     let _ = app_handle
@@ -32,8 +33,8 @@ pub fn send_request_notification(name: String, id: String, app_handle: &AppHandl
     match Notification::new()
         .summary("RQuickShare")
         .body(&body)
-        .action("accept", "Accept")
-        .action("reject", "Reject")
+        .action("accept", i18n::accept())
+        .action("reject", i18n::reject())
         .show()
     {
         Ok(n) => {
@@ -75,7 +76,7 @@ pub fn send_request_notification(name: String, id: String, app_handle: &AppHandl
 }
 
 pub fn send_temporarily_notification(app_handle: &AppHandle) {
-    let body = "RQuickShare is temporarily hidden".to_string();
+    let body = i18n::temporarily_hidden().to_string();
 
     #[cfg(not(target_os = "linux"))]
     let _ = app_handle
@@ -89,8 +90,8 @@ pub fn send_temporarily_notification(app_handle: &AppHandle) {
     match Notification::new()
         .summary("RQuickShare")
         .body(&body)
-        .action("visible", "Be visible (1m)")
-        .action("ignore", "Ignore")
+        .action("visible", i18n::be_visible())
+        .action("ignore", i18n::ignore())
         .id(1919)
         .show()
     {
