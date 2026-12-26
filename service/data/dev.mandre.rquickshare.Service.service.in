@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=dev.mandre.rquickshare.Service
+Exec=@bindir@/rquickshare-service
+SystemdService=rquickshare-service.service

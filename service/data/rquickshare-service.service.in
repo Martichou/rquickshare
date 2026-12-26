@@ -1,0 +1,24 @@
+[Unit]
+Description=Quick Share over D-Bus
+Documentation=https://github.com/Martichou/rquickshare
+
+# Started by D-Bus when a program needs it. It reads what nearby devices send,
+# so it is limited to what it does, in ways that need no user namespace.
+[Service]
+Type=dbus
+BusName=dev.mandre.rquickshare.Service
+ExecStart=@bindir@/rquickshare-service
+NoNewPrivileges=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+KeyringMode=private
+# Received files are the user's only.
+UMask=0077

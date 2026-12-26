@@ -1,0 +1,22 @@
+[package]
+name = "rquickshare-service"
+version = "0.1.0"
+edition = "2021"
+description = "Quick Share over D-Bus, for desktop shells and other programs"
+publish = false
+
+[dependencies]
+anyhow = "1.0"
+futures-util = { version = "0.3", default-features = false }
+log = "0.4"
+rand = "0.9"
+rqs_lib = { path = "../core_lib" }
+tempfile = "3"
+tokio = { version = "1.43", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = "0.7"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[profile.release]
+lto = true
+strip = true
