@@ -51,6 +51,8 @@ pub struct InboundRequest {
     pub state: InnerState,
     sender: Sender<ChannelMessage>,
     receiver: Receiver<ChannelMessage>,
+    /// Of what was offered and isn't kept.
+    ignored_payloads: Vec<i64>,
 }
 
 impl InboundRequest {
@@ -69,6 +71,7 @@ impl InboundRequest {
             },
             sender,
             receiver,
+            ignored_payloads: Vec::new(),
         }
     }
 
@@ -620,6 +623,8 @@ impl InboundRequest {
                                 .await;
                                 self.disconnection().await?;
                                 return Err(anyhow!(crate::errors::AppError::NotAnError));
+                            } else if self.ignored_payloads.contains(&payload_id) {
+                                self.state.payload_buffers.remove(&payload_id);
                             } else {
                                 let innner_frame =
                                     sharing_nearby::Frame::decode(buffer.as_slice())?;
@@ -824,7 +829,10 @@ impl InboundRequest {
         )
         .await;
 
-        if !introduction.file_metadata.is_empty() && introduction.text_metadata.is_empty() {
+        if !introduction.file_metadata.is_empty() {
+            // A text that comes with files only says what they are.
+            let texts = introduction.text_metadata.iter();
+            self.ignored_payloads = texts.map(|t| t.payload_id()).collect();
             trace!("process_introduction: handling file_metadata");
             let mut files_name = Vec::with_capacity(introduction.file_metadata.len());
             let mut sizes = Vec::with_capacity(introduction.file_metadata.len());
@@ -1357,5 +1365,47 @@ impl InboundRequest {
         // some spare time to process channel's message. Otherwise it
         // get spammed by new requests. Currently set to 10 micro secs.
         tokio::time::sleep(SANITY_DURATION).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn files_offered_with_a_text_are_kept() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _other = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let socket = listener.accept().await.unwrap().0;
+        let sender = tokio::sync::broadcast::channel(16).0;
+        let mut request = InboundRequest::new(socket, "test".into(), sender);
+
+        let offer = sharing_nearby::V1Frame {
+            introduction: Some(sharing_nearby::IntroductionFrame {
+                file_metadata: vec![sharing_nearby::FileMetadata {
+                    name: Some("a.pdf".into()),
+                    payload_id: Some(1),
+                    size: Some(10),
+                    ..Default::default()
+                }],
+                text_metadata: vec![sharing_nearby::TextMetadata {
+                    text_title: Some("a.pdf".into()),
+                    payload_id: Some(2),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        request.process_introduction(&offer).await.unwrap();
+        let shown = request.state.transfer_metadata.unwrap();
+        assert_eq!(shown.files, Some(vec!["a.pdf".to_owned()]));
+        assert!(shown.text_type.is_none());
+        assert!(request.state.transferred_files.contains_key(&1));
+        assert_eq!(request.ignored_payloads, [2]);
     }
 }
