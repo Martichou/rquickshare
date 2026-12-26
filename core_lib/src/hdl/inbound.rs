@@ -14,6 +14,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::broadcast::{Receiver, Sender};
 
+use super::plain::skip_plain_frame;
 use super::{InnerState, State};
 use crate::channel::{ChannelAction, ChannelDirection, ChannelMessage};
 use crate::hdl::info::{InternalFileInfo, TransferMetadata};
@@ -212,8 +213,10 @@ impl InboundRequest {
             }
             _ => {
                 debug!("Handling SecureMessage frame");
-                let smsg = SecureMessage::decode(&*frame_data)?;
-                self.decrypt_and_process_secure_message(&smsg).await?;
+                match SecureMessage::decode(&*frame_data) {
+                    Ok(smsg) => self.decrypt_and_process_secure_message(&smsg).await?,
+                    Err(e) => skip_plain_frame(&frame_data, e)?,
+                }
             }
         }
 

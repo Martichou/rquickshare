@@ -26,6 +26,7 @@ mod mdns;
 pub use mdns::*;
 mod outbound;
 pub use outbound::*;
+mod plain;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS, PartialEq)]

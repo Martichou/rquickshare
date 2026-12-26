@@ -21,6 +21,7 @@ use tokio::sync::broadcast::{Receiver, Sender};
 use ts_rs::TS;
 
 use super::info::{InternalFileInfo, TransferMetadata};
+use super::plain::skip_plain_frame;
 use super::{InnerState, State, TextPayloadInfo};
 use crate::channel::{ChannelAction, ChannelDirection, ChannelMessage};
 use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::upgrade_path_info::Medium;
@@ -218,8 +219,10 @@ impl OutboundRequest {
             }
             _ => {
                 debug!("Handling SecureMessage frame");
-                let smsg = SecureMessage::decode(&*frame_data)?;
-                self.decrypt_and_process_secure_message(&smsg).await?;
+                match SecureMessage::decode(&*frame_data) {
+                    Ok(smsg) => self.decrypt_and_process_secure_message(&smsg).await?,
+                    Err(e) => skip_plain_frame(&frame_data, e)?,
+                }
             }
         }
 
