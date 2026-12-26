@@ -33,6 +33,7 @@ When the port is in use, it takes another one.
 | `Peers() → a(sss)` | The devices found: id, name, kind |
 | `Route(s receiver) → s` | How a transfer to it would go: `network`, `hotspot` (a Wi-Fi network the receiver opens), `leaving-wifi` (the same if `MayLeaveWifi` is called, else Bluetooth) or `bluetooth` |
 | `MayLeaveWifi()` | Lets the caller's next transfer leave the Wi-Fi network in use until it ends |
+| `RequestRoute(t id) → s` | How a request's transfer would come: `network`, `hotspot` (a Wi-Fi network opened here) or `bluetooth`. A program that uses a channel of the card can free it before it accepts a `hotspot` |
 | `Send(a(sh) files, s receiver) → t` | Send files, each a name and an open file |
 | `SendUrl(s url, s receiver) → t` | Send a web link |
 | `Cancel(t id)` | Cancel one's own transfer |
@@ -59,4 +60,8 @@ busctl --user monitor dev.mandre.rquickshare.Service
 
 ## Devices on no shared network
 
-They are found and reached over Bluetooth, which is slow. The receiver may then open a Wi-Fi network for the transfer, joined through NetworkManager. To stay on the current network meanwhile, the card has to take two connections (`iw list`), and `rquickshare-wifi@.service`, a system unit, adds an interface for the second. A polkit rule lets whoever sits at the computer start it. Both are installed when `PREFIX` is outside the home folder.
+They are found and reached over Bluetooth, which is slow. The receiver may then open a Wi-Fi network for the transfer, joined through NetworkManager. To stay on the current network meanwhile, the card has to take two connections (`iw list`), and `rquickshare-wifi@.service`, a system unit, adds an interface for the second. If the receiver offers no network, one is opened here.
+
+For what is received over Bluetooth, the computer opens the network: `rquickshare-hotspot@.service`, a system unit, starts a Wi-Fi Direct group beside the current network, with a `wpa_supplicant` of its own and `dnsmasq` for the addresses. It gives no way to the Internet, lets in the transfer's port only, and is closed when the transfer ends. It is on the current channel in the 2.4 GHz band, else on channel 6, so the card has to take a group owner and a connection on two channels. If the sender doesn't come, the transfer goes on over Bluetooth.
+
+A polkit rule lets whoever sits at the computer start both units. They are installed when `PREFIX` is outside the home folder.
