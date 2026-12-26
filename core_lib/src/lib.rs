@@ -125,6 +125,13 @@ pub async fn hosts_for(size: u64) -> bool {
 }
 
 impl RQS {
+    fn receives_over_bluetooth(&self) -> bool {
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        return self.bluetooth;
+        #[cfg(not(all(feature = "experimental", target_os = "linux")))]
+        false
+    }
+
     pub fn new(
         visibility: Visibility,
         port_number: Option<u32>,
@@ -192,8 +199,10 @@ impl RQS {
         let ctk = ctoken.clone();
         tracker.spawn(async move { server.run(ctk).await });
 
+        // Its scan takes airtime from the Wi-Fi network that a transfer may move
+        // to. Who receives over Bluetooth is visible, and needs no hint.
         #[cfg(feature = "experimental")]
-        {
+        if !self.receives_over_bluetooth() {
             if let Ok(ble) = BleListener::new(self.ble_sender.clone())
                 .await
                 .inspect_err(|err| warn!("BleListener: {}", err))

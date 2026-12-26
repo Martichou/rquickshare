@@ -8,6 +8,8 @@ Documentation=https://github.com/Martichou/rquickshare
 Type=dbus
 BusName=dev.mandre.rquickshare.Service
 ExecStart=@bindir@/rquickshare-service
+# The network of a transfer that was cut off.
+ExecStopPost=-/usr/bin/systemctl stop --no-ask-password --no-block rquickshare-hotspot@%u.service
 NoNewPrivileges=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
