@@ -4,7 +4,7 @@ use p256::{PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use self::info::{InternalFileInfo, TransferMetadata};
+use self::info::InternalFileInfo;
 use crate::securegcm::ukey2_client_init::CipherCommitment;
 use crate::utils::RemoteDeviceInfo;
 
@@ -19,6 +19,7 @@ pub use blea::*;
 mod inbound;
 pub use inbound::*;
 pub(crate) mod info;
+pub use info::TransferMetadata;
 mod mdns_discovery;
 pub use mdns_discovery::*;
 mod mdns;

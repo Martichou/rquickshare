@@ -8,10 +8,8 @@ use std::time::Duration;
 use anyhow::anyhow;
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
-use libaes::{Cipher, AES_256_KEY_LEN};
 use p256::ecdh::diffie_hellman;
-use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
-use p256::{EncodedPoint, PublicKey};
+use p256::elliptic_curve::sec1::ToEncodedPoint;
 use prost::Message;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -46,8 +44,8 @@ use crate::sharing_nearby::{
     TextMetadata,
 };
 use crate::utils::{
-    encode_point, gen_ecdsa_keypair, gen_random, hkdf_extract_expand, stream_read_exact,
-    to_four_digit_string, DeviceType, RemoteDeviceInfo,
+    aes_decrypt, aes_encrypt, decode_public_key, encode_point, gen_ecdsa_keypair, gen_random,
+    hkdf_extract_expand, stream_read_exact, to_four_digit_string, DeviceType, RemoteDeviceInfo,
 };
 use crate::{device_name, location_nearby_connections, sharing_nearby};
 
@@ -445,9 +443,7 @@ impl OutboundRequest {
         let msg_data = header_and_body.body;
         let key = self.state.decrypt_key.as_ref().unwrap();
 
-        let mut cipher = Cipher::new_256(key[..AES_256_KEY_LEN].try_into()?);
-        cipher.set_auto_padding(true);
-        let decrypted = cipher.cbc_decrypt(header_and_body.header.iv(), &msg_data);
+        let decrypted = aes_decrypt(key, header_and_body.header.iv(), msg_data)?;
 
         let d2d_msg = DeviceToDeviceMessage::decode(&*decrypted)?;
 
@@ -854,7 +850,10 @@ impl OutboundRequest {
                             };
 
                             info!("> Currently sending {:?}", curr_state.file_url);
-                            if curr_state.bytes_transferred == curr_state.total_size {
+                            // An empty file still needs its last chunk.
+                            if curr_state.total_size > 0
+                                && curr_state.bytes_transferred == curr_state.total_size
+                            {
                                 debug!("File {current} finished");
                                 self.update_state(
                                     |e| {
@@ -871,8 +870,16 @@ impl OutboundRequest {
                                 break;
                             }
 
-                            let mut buffer = vec![0u8; 512 * 1024];
+                            // Only as much as was announced, even if the file grew.
+                            let left = curr_state.total_size - curr_state.bytes_transferred;
+                            let mut buffer = vec![0u8; left.min(512 * 1024) as usize];
                             let bytes_read = curr_state.file.as_ref().unwrap().read(&mut buffer)?;
+                            if bytes_read == 0 && left > 0 {
+                                return Err(anyhow!(
+                                    "{:?} got shorter while it was sent",
+                                    curr_state.file_url
+                                ));
+                            }
 
                             (
                                 InternalFileInfo {
@@ -1094,21 +1101,7 @@ impl OutboundRequest {
             .ec_p256_public_key
             .ok_or_else(|| anyhow!("Missing required fields"))?;
 
-        let mut bytes = vec![0x04];
-        // Ensure no more than 32 bytes for the keys
-        if peer_p256_key.x.len() > 32 {
-            bytes.extend_from_slice(&peer_p256_key.x[peer_p256_key.x.len() - 32..]);
-        } else {
-            bytes.extend_from_slice(&peer_p256_key.x);
-        }
-        if peer_p256_key.y.len() > 32 {
-            bytes.extend_from_slice(&peer_p256_key.y[peer_p256_key.y.len() - 32..]);
-        } else {
-            bytes.extend_from_slice(&peer_p256_key.y);
-        }
-
-        let encoded_point = EncodedPoint::from_bytes(bytes)?;
-        let peer_key = PublicKey::from_encoded_point(&encoded_point).unwrap();
+        let peer_key = decode_public_key(&peer_p256_key.x, &peer_p256_key.y)?;
         let priv_key = self.state.private_key.as_ref().unwrap();
 
         let dhs = diffie_hellman(priv_key.to_nonzero_scalar(), peer_key.as_affine());
@@ -1255,9 +1248,7 @@ impl OutboundRequest {
         let msg_data = d2d_msg.encode_to_vec();
         let iv = gen_random(16);
 
-        let mut cipher = Cipher::new_256(&key[..AES_256_KEY_LEN].try_into().unwrap());
-        cipher.set_auto_padding(true);
-        let encrypted = cipher.cbc_encrypt(&iv, &msg_data);
+        let encrypted = aes_encrypt(key, &iv, msg_data)?;
 
         let hb = HeaderAndBody {
             body: encrypted,
@@ -1277,11 +1268,12 @@ impl OutboundRequest {
         };
 
         let mut hmac = HmacSha256::new_from_slice(self.state.send_hmac_key.as_ref().unwrap())?;
-        hmac.update(&hb.encode_to_vec());
+        let header_and_body = hb.encode_to_vec();
+        hmac.update(&header_and_body);
         let result = hmac.finalize();
 
         let smsg = SecureMessage {
-            header_and_body: hb.encode_to_vec(),
+            header_and_body,
             signature: result.into_bytes().to_vec(),
         };
 

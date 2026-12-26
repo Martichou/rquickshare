@@ -5,10 +5,8 @@ use std::time::Duration;
 use anyhow::anyhow;
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
-use libaes::{Cipher, AES_256_KEY_LEN};
 use p256::ecdh::diffie_hellman;
-use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
-use p256::{EncodedPoint, PublicKey};
+use p256::elliptic_curve::sec1::ToEncodedPoint;
 use prost::Message;
 use rand::Rng;
 use sha2::{Digest, Sha256, Sha512};
@@ -35,8 +33,9 @@ use crate::securemessage::{
 };
 use crate::sharing_nearby::{paired_key_result_frame, text_metadata};
 use crate::utils::{
-    encode_point, gen_ecdsa_keypair, gen_random, get_download_dir, hkdf_extract_expand,
-    stream_read_exact, to_four_digit_string, DeviceType, RemoteDeviceInfo,
+    aes_decrypt, aes_encrypt, decode_public_key, encode_point, gen_ecdsa_keypair, gen_random,
+    get_download_dir, hkdf_extract_expand, stream_read_exact, to_four_digit_string, DeviceType,
+    RemoteDeviceInfo,
 };
 use crate::{location_nearby_connections, sharing_nearby};
 
@@ -488,9 +487,7 @@ impl InboundRequest {
         let msg_data = header_and_body.body;
         let key = self.state.decrypt_key.as_ref().unwrap();
 
-        let mut cipher = Cipher::new_256(key[..AES_256_KEY_LEN].try_into()?);
-        cipher.set_auto_padding(true);
-        let decrypted = cipher.cbc_decrypt(header_and_body.header.iv(), &msg_data);
+        let decrypted = aes_decrypt(key, header_and_body.header.iv(), msg_data)?;
 
         let d2d_msg = DeviceToDeviceMessage::decode(&*decrypted)?;
 
@@ -1095,22 +1092,7 @@ impl InboundRequest {
             .ec_p256_public_key
             .ok_or_else(|| anyhow!("Missing required fields"))?;
 
-        let mut bytes = vec![0x04];
-        // Ensure no more than 32 bytes for the keys
-        if peer_p256_key.x.len() > 32 {
-            bytes.extend_from_slice(&peer_p256_key.x[peer_p256_key.x.len() - 32..]);
-        } else {
-            bytes.extend_from_slice(&peer_p256_key.x);
-        }
-        if peer_p256_key.y.len() > 32 {
-            bytes.extend_from_slice(&peer_p256_key.y[peer_p256_key.y.len() - 32..]);
-        } else {
-            bytes.extend_from_slice(&peer_p256_key.y);
-        }
-
-        let encoded_point = EncodedPoint::from_bytes(bytes)?;
-        let peer_key = Option::<PublicKey>::from(PublicKey::from_encoded_point(&encoded_point))
-            .ok_or_else(|| anyhow!("Invalid public key"))?;
+        let peer_key = decode_public_key(&peer_p256_key.x, &peer_p256_key.y)?;
         let priv_key = self.state.private_key.as_ref().unwrap();
 
         let dhs = diffie_hellman(priv_key.to_nonzero_scalar(), peer_key.as_affine());
@@ -1253,9 +1235,7 @@ impl InboundRequest {
         let msg_data = d2d_msg.encode_to_vec();
         let iv = gen_random(16);
 
-        let mut cipher = Cipher::new_256(&key[..AES_256_KEY_LEN].try_into().unwrap());
-        cipher.set_auto_padding(true);
-        let encrypted = cipher.cbc_encrypt(&iv, &msg_data);
+        let encrypted = aes_encrypt(key, &iv, msg_data)?;
 
         let hb = HeaderAndBody {
             body: encrypted,
@@ -1275,11 +1255,12 @@ impl InboundRequest {
         };
 
         let mut hmac = HmacSha256::new_from_slice(self.state.send_hmac_key.as_ref().unwrap())?;
-        hmac.update(&hb.encode_to_vec());
+        let header_and_body = hb.encode_to_vec();
+        hmac.update(&header_and_body);
         let result = hmac.finalize();
 
         let smsg = SecureMessage {
-            header_and_body: hb.encode_to_vec(),
+            header_and_body,
             signature: result.into_bytes().to_vec(),
         };
 

@@ -6,9 +6,6 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::anyhow;
 use channel::ChannelMessage;
-#[cfg(all(feature = "experimental", target_os = "linux"))]
-use hdl::BleAdvertiser;
-use hdl::MDnsDiscovery;
 use once_cell::sync::Lazy;
 use rand::distr::Alphanumeric;
 use rand::Rng;
@@ -20,7 +17,6 @@ use tokio_util::task::TaskTracker;
 #[cfg(feature = "experimental")]
 use crate::hdl::BleListener;
 use crate::hdl::MDnsServer;
-use crate::manager::TcpServer;
 
 pub mod channel;
 mod errors;
@@ -28,8 +24,13 @@ mod hdl;
 mod manager;
 mod utils;
 
-pub use hdl::{EndpointInfo, OutboundPayload, State, Visibility};
-pub use manager::SendInfo;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub use hdl::BleAdvertiser;
+pub use hdl::{
+    EndpointInfo, MDnsDiscovery, OutboundPayload, State, TextPayloadType, TransferMetadata,
+    Visibility,
+};
+pub use manager::{SendInfo, TcpServer};
 pub use utils::DeviceType;
 
 pub mod sharing_nearby {

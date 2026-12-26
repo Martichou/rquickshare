@@ -16,17 +16,18 @@ bluer = { version = "0.17", features = ["full"], optional = true }
 dbus = { version = "0.9", features = ["vendored"] }
 
 [dependencies]
+aes = "0.8"
 anyhow = "1.0"
 base64 = "0.22"
 btleplug = { version = "0.11", optional = true }
 bytes = "1.10"
+cbc = { version = "0.1", features = ["alloc"] }
 directories = "6.0"
 futures = "0.3"
 get_if_addrs = "0.5"
 hex = "0.4"
 hkdf = "0.12"
 hmac = "0.12"
-libaes = "0.7"
 log = "0.4"
 mdns-sd = { git = "https://github.com/Martichou/mdns-sd", branch = "unsolicited" }
 mime_guess = "2.0"

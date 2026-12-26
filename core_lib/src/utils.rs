@@ -1,6 +1,8 @@
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
+use aes::cipher::block_padding::Pkcs7;
+use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use anyhow::anyhow;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -147,6 +149,49 @@ pub fn encode_point(unsigned: Bytes) -> Result<Vec<u8>, anyhow::Error> {
     Ok(big_int.to_signed_bytes_be())
 }
 
+/// The public key a device sent as two big-endian numbers. They may have a zero
+/// in front, for their sign, and miss the zeros they start with.
+pub fn decode_public_key(x: &[u8], y: &[u8]) -> Result<PublicKey, anyhow::Error> {
+    // Uncompressed.
+    let mut point = [0u8; 65];
+    point[0] = 0x04;
+    for (number, to) in [(x, 1), (y, 33)] {
+        let start = number.iter().position(|b| *b != 0).unwrap_or(number.len());
+        let number = &number[start..];
+        if number.len() > 32 {
+            return Err(anyhow!("Invalid public key"));
+        }
+        let end = to + 32;
+        point[end - number.len()..end].copy_from_slice(number);
+    }
+
+    Ok(PublicKey::from_sec1_bytes(&point)?)
+}
+
+/// AES-256-CBC with PKCS#7 padding, in place.
+pub fn aes_encrypt(key: &[u8], iv: &[u8], mut data: Vec<u8>) -> Result<Vec<u8>, anyhow::Error> {
+    let cipher = cbc::Encryptor::<aes::Aes256>::new_from_slices(key, iv)?;
+    let len = data.len();
+    // Up to one more block.
+    data.resize(len + 16, 0);
+    let len = cipher
+        .encrypt_padded_mut::<Pkcs7>(&mut data, len)
+        .map_err(|e| anyhow!("Cannot encrypt: {e}"))?
+        .len();
+    data.truncate(len);
+    Ok(data)
+}
+
+pub fn aes_decrypt(key: &[u8], iv: &[u8], mut data: Vec<u8>) -> Result<Vec<u8>, anyhow::Error> {
+    let cipher = cbc::Decryptor::<aes::Aes256>::new_from_slices(key, iv)?;
+    let len = cipher
+        .decrypt_padded_mut::<Pkcs7>(&mut data)
+        .map_err(|e| anyhow!("Cannot decrypt: {e}"))?
+        .len();
+    data.truncate(len);
+    Ok(data)
+}
+
 pub fn hkdf_extract_expand(
     salt: &[u8],
     input: &[u8],
@@ -235,5 +280,40 @@ mod tests {
 
         assert_eq!(parse_info.1, device_name);
         assert_eq!(parse_info.0, device_type);
+    }
+
+    /// One key in 128 has a coordinate shorter than 32 bytes once encoded.
+    #[test]
+    fn every_public_key_is_understood() {
+        use p256::elliptic_curve::sec1::ToEncodedPoint;
+
+        let mut short = 0;
+        while short < 3 {
+            let (_, key) = gen_ecdsa_keypair();
+            let point = key.to_encoded_point(false);
+            let encode = |n: &[u8]| encode_point(Bytes::copy_from_slice(n)).unwrap();
+            let (x, y) = (encode(point.x().unwrap()), encode(point.y().unwrap()));
+            assert_eq!(decode_public_key(&x, &y).unwrap(), key);
+            if x.len() < 32 || y.len() < 32 {
+                short += 1;
+            }
+        }
+        assert!(decode_public_key(&[1], &[1]).is_err());
+        assert!(decode_public_key(&[1; 33], &[1; 32]).is_err());
+    }
+
+    #[test]
+    fn what_is_encrypted_is_decrypted() {
+        let (key, iv) = ([7u8; 32], [9u8; 16]);
+        for len in [0, 1, 15, 16, 17, 1000] {
+            let data = vec![42u8; len];
+            let encrypted = aes_encrypt(&key, &iv, data.clone()).unwrap();
+            assert_eq!(encrypted.len(), (len / 16 + 1) * 16);
+            assert_eq!(aes_decrypt(&key, &iv, encrypted).unwrap(), data);
+        }
+        // Not whole blocks, or no IV.
+        assert!(aes_decrypt(&key, &iv, vec![0; 15]).is_err());
+        assert!(aes_decrypt(&key, &[], vec![0; 16]).is_err());
+        assert!(aes_decrypt(&key, &iv, vec![]).is_err());
     }
 }
