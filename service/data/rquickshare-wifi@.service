@@ -1,0 +1,20 @@
+[Unit]
+Description=Second Wi-Fi interface beside %i, for a Quick Share transfer
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# One left behind.
+ExecStartPre=-/usr/bin/iw dev rqswifi0 del
+ExecStart=/usr/bin/iw dev %i interface add rqswifi0 type managed
+ExecStop=/usr/bin/iw dev rqswifi0 del
+
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelModules=yes
+# AF_UNIX: iw looks the interface up with it.
+RestrictAddressFamilies=AF_NETLINK AF_UNIX

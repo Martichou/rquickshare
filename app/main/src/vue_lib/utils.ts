@@ -141,6 +141,7 @@ async function sendInfo(vm: TauriVM, eid: string) {
 		name: ei.name ?? 'Unknown',
 		addr: ei.ip + ":" + ei.port,
 		ob: vm.outboundPayload,
+		leave_wifi: false,
 	};
 
 	await vm.invoke('send_payload', { message: msg });

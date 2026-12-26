@@ -5,24 +5,32 @@ use std::time::Duration;
 use anyhow::anyhow;
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
-use libaes::{Cipher, AES_256_KEY_LEN};
 use p256::ecdh::diffie_hellman;
-use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
-use p256::{EncodedPoint, PublicKey};
+use p256::elliptic_curve::sec1::ToEncodedPoint;
 use prost::Message;
 use rand::Rng;
 use sha2::{Digest, Sha256, Sha512};
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
 use tokio::sync::broadcast::{Receiver, Sender};
 
-use super::{InnerState, State};
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+use super::host::{Host, Hosting};
+use super::plain::skip_plain_frame;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+use super::upgrade::{event, event_of, negotiation, say_goodbye};
+use super::{InnerState, Socket, State};
 use crate::channel::{ChannelAction, ChannelDirection, ChannelMessage};
 use crate::hdl::info::{InternalFileInfo, TransferMetadata};
 use crate::hdl::{TextPayloadInfo, TextPayloadType};
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
+    upgrade_path_info::Medium, EventType,
+};
 use crate::location_nearby_connections::payload_transfer_frame::{
     payload_header, PacketType, PayloadChunk, PayloadHeader,
 };
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+use crate::location_nearby_connections::BandwidthUpgradeNegotiationFrame;
 use crate::location_nearby_connections::{KeepAliveFrame, OfflineFrame, PayloadTransferFrame};
 use crate::securegcm::ukey2_alert::AlertType;
 use crate::securegcm::{
@@ -35,8 +43,9 @@ use crate::securemessage::{
 };
 use crate::sharing_nearby::{paired_key_result_frame, text_metadata};
 use crate::utils::{
-    encode_point, gen_ecdsa_keypair, gen_random, get_download_dir, hkdf_extract_expand,
-    stream_read_exact, to_four_digit_string, DeviceType, RemoteDeviceInfo,
+    aes_decrypt, aes_encrypt, decode_public_key, encode_point, gen_ecdsa_keypair, gen_random,
+    get_download_dir, hkdf_extract_expand, stream_read_exact, to_four_digit_string, DeviceType,
+    RemoteDeviceInfo,
 };
 use crate::{location_nearby_connections, sharing_nearby};
 
@@ -47,14 +56,35 @@ const SANITY_DURATION: Duration = Duration::from_micros(10);
 
 #[derive(Debug)]
 pub struct InboundRequest {
-    socket: TcpStream,
+    socket: Socket,
     pub state: InnerState,
     sender: Sender<ChannelMessage>,
     receiver: Receiver<ChannelMessage>,
+    /// Of what was offered and isn't kept.
+    ignored_payloads: Vec<i64>,
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    upgrade: Upgrade,
+}
+
+/// Moving to a Wi-Fi network opened here.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+#[derive(Debug, Default)]
+struct Upgrade {
+    /// The sender's, and the media it takes.
+    endpoint_id: String,
+    media: Vec<Medium>,
+    events: Option<tokio::sync::mpsc::Receiver<Hosting>>,
+    /// Where to go on, once all that was sent here has been read.
+    next: Option<(Socket, Host)>,
+    /// The sender said that nothing more comes here, and that it knows the same.
+    last: bool,
+    safe: bool,
+    /// The network in use.
+    host: Option<Host>,
 }
 
 impl InboundRequest {
-    pub fn new(socket: TcpStream, id: String, sender: Sender<ChannelMessage>) -> Self {
+    pub fn new(socket: Socket, id: String, sender: Sender<ChannelMessage>) -> Self {
         let receiver = sender.subscribe();
 
         Self {
@@ -69,14 +99,34 @@ impl InboundRequest {
             },
             sender,
             receiver,
+            ignored_payloads: Vec::new(),
+            #[cfg(all(feature = "experimental", target_os = "linux"))]
+            upgrade: Upgrade::default(),
         }
     }
 
     pub async fn handle(&mut self) -> Result<(), anyhow::Error> {
         // Buffer for the 4-byte length
         let mut length_buf = [0u8; 4];
+        let mut waiting = [0u8; 1];
+
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        let hosting = async {
+            match self.upgrade.events.as_mut() {
+                Some(events) => events.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        #[cfg(not(all(feature = "experimental", target_os = "linux")))]
+        let hosting = std::future::pending::<Option<()>>();
 
         tokio::select! {
+            event = hosting => {
+                #[cfg(all(feature = "experimental", target_os = "linux"))]
+                self.on_hosting(event).await?;
+                #[cfg(not(all(feature = "experimental", target_os = "linux")))]
+                let _ = event;
+            },
             i = self.receiver.recv() => {
                 match i {
                     Ok(channel_msg) => {
@@ -126,8 +176,11 @@ impl InboundRequest {
                     }
                 }
             },
-            h = stream_read_exact(&mut self.socket, &mut length_buf) => {
-                h?;
+            // Only waits here: a read dropped halfway, when a message comes on
+            // the channel, would lose the bytes it had already taken.
+            r = self.socket.peek(&mut waiting) => {
+                r?;
+                stream_read_exact(&mut self.socket, &mut length_buf).await?;
 
                 self._handle(length_buf).await?
             }
@@ -155,6 +208,17 @@ impl InboundRequest {
                 debug!("Handling State::Initial frame");
                 let frame = location_nearby_connections::OfflineFrame::decode(&*frame_data)?;
                 let rdi = self.process_connection_request(&frame)?;
+                #[cfg(all(feature = "experimental", target_os = "linux"))]
+                if let Some(request) = frame
+                    .v1
+                    .as_ref()
+                    .and_then(|v| v.connection_request.as_ref())
+                {
+                    self.upgrade.endpoint_id = request.endpoint_id().to_owned();
+                    let media = request.mediums.iter();
+                    self.upgrade.media = media.filter_map(|m| Medium::try_from(*m).ok()).collect();
+                    debug!("The sender takes {:?}", self.upgrade.media);
+                }
                 info!("RemoteDeviceInfo: {:?}", &rdi);
 
                 // Advance current state
@@ -209,8 +273,10 @@ impl InboundRequest {
             }
             _ => {
                 debug!("Handling SecureMessage frame");
-                let smsg = SecureMessage::decode(&*frame_data)?;
-                self.decrypt_and_process_secure_message(&smsg).await?;
+                match SecureMessage::decode(&*frame_data) {
+                    Ok(smsg) => self.decrypt_and_process_secure_message(&smsg).await?,
+                    Err(e) => skip_plain_frame(&frame_data, e)?,
+                }
             }
         }
 
@@ -484,9 +550,7 @@ impl InboundRequest {
         let msg_data = header_and_body.body;
         let key = self.state.decrypt_key.as_ref().unwrap();
 
-        let mut cipher = Cipher::new_256(key[..AES_256_KEY_LEN].try_into()?);
-        cipher.set_auto_padding(true);
-        let decrypted = cipher.cbc_decrypt(header_and_body.header.iv(), &msg_data);
+        let decrypted = aes_decrypt(key, header_and_body.header.iv(), msg_data)?;
 
         let d2d_msg = DeviceToDeviceMessage::decode(&*decrypted)?;
 
@@ -616,6 +680,8 @@ impl InboundRequest {
                                 .await;
                                 self.disconnection().await?;
                                 return Err(anyhow!(crate::errors::AppError::NotAnError));
+                            } else if self.ignored_payloads.contains(&payload_id) {
+                                self.state.payload_buffers.remove(&payload_id);
                             } else {
                                 let innner_frame =
                                     sharing_nearby::Frame::decode(buffer.as_slice())?;
@@ -699,8 +765,12 @@ impl InboundRequest {
                 trace!("Sending keepalive");
                 self.send_keepalive(true).await?;
             }
+            #[cfg(all(feature = "experimental", target_os = "linux"))]
+            location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation => {
+                self.on_negotiation(event_of(&offline)).await?;
+            }
             _ => {
-                error!("Unhandled offline frame encrypted: {:?}", offline);
+                debug!("Unhandled frame of type {:?}", v1_frame.r#type);
             }
         }
 
@@ -820,9 +890,13 @@ impl InboundRequest {
         )
         .await;
 
-        if !introduction.file_metadata.is_empty() && introduction.text_metadata.is_empty() {
+        if !introduction.file_metadata.is_empty() {
+            // A text that comes with files only says what they are.
+            let texts = introduction.text_metadata.iter();
+            self.ignored_payloads = texts.map(|t| t.payload_id()).collect();
             trace!("process_introduction: handling file_metadata");
             let mut files_name = Vec::with_capacity(introduction.file_metadata.len());
+            let mut sizes = Vec::with_capacity(introduction.file_metadata.len());
             let mut total_bytes: u64 = 0;
 
             for file in &introduction.file_metadata {
@@ -855,7 +929,9 @@ impl InboundRequest {
                     total_size: file.size(),
                     file: None,
                 };
-                total_bytes += info.total_size as u64;
+                let size = info.total_size as u64;
+                total_bytes += size;
+                sizes.push(size);
                 self.state.transferred_files.insert(file.payload_id(), info);
                 files_name.push(file.name().to_owned());
             }
@@ -870,6 +946,7 @@ impl InboundRequest {
                 ),
                 source: self.state.remote_device_info.clone(),
                 files: Some(files_name),
+                sizes: Some(sizes),
                 pin_code: self.state.pin_code.clone(),
                 text_description: None,
                 total_bytes,
@@ -896,6 +973,7 @@ impl InboundRequest {
                         source: self.state.remote_device_info.clone(),
                         files: None,
                         pin_code: self.state.pin_code.clone(),
+                        text_type: Some(TextPayloadType::Url),
                         text_description: meta.text_title.clone(),
                         ..Default::default()
                     };
@@ -919,6 +997,7 @@ impl InboundRequest {
                         source: self.state.remote_device_info.clone(),
                         files: None,
                         pin_code: self.state.pin_code.clone(),
+                        text_type: Some(TextPayloadType::Text),
                         text_description: meta.text_title.clone(),
                         ..Default::default()
                     };
@@ -951,6 +1030,7 @@ impl InboundRequest {
                 source: self.state.remote_device_info.clone(),
                 files: None,
                 pin_code: self.state.pin_code.clone(),
+                text_type: Some(TextPayloadType::Wifi),
                 text_description: meta.ssid.clone(),
                 ..Default::default()
             };
@@ -998,8 +1078,19 @@ impl InboundRequest {
         }
     }
 
+    /// Removes the files of a transfer that ended before they were complete.
+    pub fn remove_incomplete_files(&mut self) {
+        for (_, info) in self.state.transferred_files.drain() {
+            if info.file.is_some() {
+                info!("Removing incomplete file: {:?}", info.file_url);
+                let _ = std::fs::remove_file(&info.file_url);
+            }
+        }
+    }
+
     async fn accept_transfer(&mut self) -> Result<(), anyhow::Error> {
         let ids: Vec<i64> = self.state.transferred_files.keys().cloned().collect();
+        let mut paths = Vec::with_capacity(ids.len());
 
         for id in ids {
             let mfi = self.state.transferred_files.get_mut(&id).unwrap();
@@ -1007,6 +1098,12 @@ impl InboundRequest {
             let file = File::create(&mfi.file_url)?;
             info!("Created file: {:?}", &file);
             mfi.file = Some(file);
+            paths.push(mfi.file_url.to_string_lossy().into_owned());
+        }
+        if let Some(tmd) = self.state.transfer_metadata.as_mut() {
+            if !paths.is_empty() {
+                tmd.paths = Some(paths);
+            }
         }
 
         let frame = sharing_nearby::Frame {
@@ -1030,7 +1127,107 @@ impl InboundRequest {
         )
         .await;
 
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        self.start_upgrade().await;
         Ok(())
+    }
+
+    /// Opens a Wi-Fi network for the rest of the transfer, which goes on
+    /// meanwhile.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    async fn start_upgrade(&mut self) {
+        let metadata = self.state.transfer_metadata.as_ref();
+        let size = metadata.map_or(0, |m| m.total_bytes);
+        if !self.socket.is_bluetooth()
+            || size < super::host::WORTH_IT
+            || !super::host::available().await
+        {
+            return;
+        }
+        let Some(medium) = super::host::medium(&self.upgrade.media) else {
+            info!(
+                "The sender takes no Wi-Fi network: {:?}",
+                self.upgrade.media
+            );
+            return;
+        };
+        let (sender, events) = tokio::sync::mpsc::channel(2);
+        self.upgrade.events = Some(events);
+        let endpoint_id = self.upgrade.endpoint_id.clone();
+        tokio::spawn(super::host::host(medium, Some(endpoint_id), sender));
+    }
+
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    async fn on_hosting(&mut self, event_: Option<Hosting>) -> Result<(), anyhow::Error> {
+        match event_ {
+            Some(Hosting::Open(info)) => {
+                let offer = negotiation(BandwidthUpgradeNegotiationFrame {
+                    event_type: Some(EventType::UpgradePathAvailable.into()),
+                    upgrade_path_info: Some(info),
+                    ..Default::default()
+                });
+                self.encrypt_and_send(&offer).await
+            }
+            Some(Hosting::Joined(socket, host)) => {
+                self.upgrade.events = None;
+                self.upgrade.next = Some((socket, host));
+                self.encrypt_and_send(&event(EventType::LastWriteToPriorChannel))
+                    .await?;
+                // It may have said so before.
+                if self.upgrade.last {
+                    self.encrypt_and_send(&event(EventType::SafeToClosePriorChannel))
+                        .await?;
+                }
+                self.move_on().await;
+                Ok(())
+            }
+            Some(Hosting::Failed(e)) => {
+                info!("Staying on this connection: {e}");
+                self.upgrade.events = None;
+                Ok(())
+            }
+            None => {
+                self.upgrade.events = None;
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    async fn on_negotiation(&mut self, said: Option<EventType>) -> Result<(), anyhow::Error> {
+        match said {
+            Some(EventType::LastWriteToPriorChannel) => {
+                self.upgrade.last = true;
+                if self.upgrade.next.is_some() {
+                    self.encrypt_and_send(&event(EventType::SafeToClosePriorChannel))
+                        .await?;
+                }
+            }
+            Some(EventType::SafeToClosePriorChannel) => self.upgrade.safe = true,
+            Some(EventType::UpgradeFailure) => {
+                info!("Staying on this connection: the sender could not join");
+                // Closes the network.
+                self.upgrade.events = None;
+            }
+            other => debug!("Nothing to do for {other:?}"),
+        }
+        self.move_on().await;
+        Ok(())
+    }
+
+    /// Goes on with the next connection once nothing more comes on this one.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    async fn move_on(&mut self) {
+        if !(self.upgrade.last && self.upgrade.safe) {
+            return;
+        }
+        if let Some((socket, host)) = self.upgrade.next.take() {
+            let mut left = std::mem::replace(&mut self.socket, socket);
+            say_goodbye(&mut left).await;
+            self.upgrade.host = Some(host);
+            (self.upgrade.last, self.upgrade.safe) = (false, false);
+            info!("The transfer goes on over Wi-Fi");
+        }
     }
 
     async fn reject_transfer(
@@ -1067,21 +1264,7 @@ impl InboundRequest {
             .ec_p256_public_key
             .ok_or_else(|| anyhow!("Missing required fields"))?;
 
-        let mut bytes = vec![0x04];
-        // Ensure no more than 32 bytes for the keys
-        if peer_p256_key.x.len() > 32 {
-            bytes.extend_from_slice(&peer_p256_key.x[peer_p256_key.x.len() - 32..]);
-        } else {
-            bytes.extend_from_slice(&peer_p256_key.x);
-        }
-        if peer_p256_key.y.len() > 32 {
-            bytes.extend_from_slice(&peer_p256_key.y[peer_p256_key.y.len() - 32..]);
-        } else {
-            bytes.extend_from_slice(&peer_p256_key.y);
-        }
-
-        let encoded_point = EncodedPoint::from_bytes(bytes)?;
-        let peer_key = PublicKey::from_encoded_point(&encoded_point).unwrap();
+        let peer_key = decode_public_key(&peer_p256_key.x, &peer_p256_key.y)?;
         let priv_key = self.state.private_key.as_ref().unwrap();
 
         let dhs = diffie_hellman(priv_key.to_nonzero_scalar(), peer_key.as_affine());
@@ -1224,9 +1407,7 @@ impl InboundRequest {
         let msg_data = d2d_msg.encode_to_vec();
         let iv = gen_random(16);
 
-        let mut cipher = Cipher::new_256(&key[..AES_256_KEY_LEN].try_into().unwrap());
-        cipher.set_auto_padding(true);
-        let encrypted = cipher.cbc_encrypt(&iv, &msg_data);
+        let encrypted = aes_encrypt(key, &iv, msg_data)?;
 
         let hb = HeaderAndBody {
             body: encrypted,
@@ -1246,11 +1427,12 @@ impl InboundRequest {
         };
 
         let mut hmac = HmacSha256::new_from_slice(self.state.send_hmac_key.as_ref().unwrap())?;
-        hmac.update(&hb.encode_to_vec());
+        let header_and_body = hb.encode_to_vec();
+        hmac.update(&header_and_body);
         let result = hmac.finalize();
 
         let smsg = SecureMessage {
-            header_and_body: hb.encode_to_vec(),
+            header_and_body,
             signature: result.into_bytes().to_vec(),
         };
 
@@ -1344,5 +1526,47 @@ impl InboundRequest {
         // some spare time to process channel's message. Otherwise it
         // get spammed by new requests. Currently set to 10 micro secs.
         tokio::time::sleep(SANITY_DURATION).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn files_offered_with_a_text_are_kept() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _other = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let socket = listener.accept().await.unwrap().0.into();
+        let sender = tokio::sync::broadcast::channel(16).0;
+        let mut request = InboundRequest::new(socket, "test".into(), sender);
+
+        let offer = sharing_nearby::V1Frame {
+            introduction: Some(sharing_nearby::IntroductionFrame {
+                file_metadata: vec![sharing_nearby::FileMetadata {
+                    name: Some("a.pdf".into()),
+                    payload_id: Some(1),
+                    size: Some(10),
+                    ..Default::default()
+                }],
+                text_metadata: vec![sharing_nearby::TextMetadata {
+                    text_title: Some("a.pdf".into()),
+                    payload_id: Some(2),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        request.process_introduction(&offer).await.unwrap();
+        let shown = request.state.transfer_metadata.unwrap();
+        assert_eq!(shown.files, Some(vec!["a.pdf".to_owned()]));
+        assert!(shown.text_type.is_none());
+        assert!(request.state.transferred_files.contains_key(&1));
+        assert_eq!(request.ignored_payloads, [2]);
     }
 }
