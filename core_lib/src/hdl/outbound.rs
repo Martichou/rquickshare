@@ -15,14 +15,13 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
 use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::broadcast::{Receiver, Sender};
 use ts_rs::TS;
 
 use super::info::{InternalFileInfo, TransferMetadata};
 use super::plain::skip_plain_frame;
-use super::{InnerState, State, TextPayloadInfo};
+use super::{InnerState, Socket, State, TextPayloadInfo};
 use crate::channel::{ChannelAction, ChannelDirection, ChannelMessage};
 use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::upgrade_path_info::Medium;
 use crate::location_nearby_connections::connection_response_frame::ResponseStatus;
@@ -66,7 +65,7 @@ pub enum OutboundPayload {
 #[derive(Debug)]
 pub struct OutboundRequest {
     endpoint_id: [u8; 4],
-    socket: TcpStream,
+    socket: Socket,
     pub state: InnerState,
     sender: Sender<ChannelMessage>,
     receiver: Receiver<ChannelMessage>,
@@ -76,7 +75,7 @@ pub struct OutboundRequest {
 impl OutboundRequest {
     pub fn new(
         endpoint_id: [u8; 4],
-        socket: TcpStream,
+        socket: Socket,
         id: String,
         sender: Sender<ChannelMessage>,
         payload: OutboundPayload,
@@ -247,7 +246,11 @@ impl OutboundRequest {
                         }
                         .serialize(),
                     ),
-                    mediums: vec![Medium::WifiLan.into()],
+                    mediums: vec![if self.socket.is_bluetooth() {
+                        Medium::Bluetooth.into()
+                    } else {
+                        Medium::WifiLan.into()
+                    }],
                     ..Default::default()
                 }),
                 ..Default::default()

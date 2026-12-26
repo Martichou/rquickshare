@@ -25,7 +25,7 @@ mod manager;
 mod utils;
 
 #[cfg(all(feature = "experimental", target_os = "linux"))]
-pub use hdl::BleAdvertiser;
+pub use hdl::{endpoint_tag, BleAdvertiser, BluetoothDiscovery};
 pub use hdl::{
     EndpointInfo, MDnsDiscovery, OutboundPayload, State, TextPayloadType, TransferMetadata,
     Visibility,

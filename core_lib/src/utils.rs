@@ -16,7 +16,6 @@ use rand::{Rng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use tokio::io::AsyncReadExt;
-use tokio::net::TcpStream;
 use ts_rs::TS;
 
 use crate::CUSTOM_DOWNLOAD;
@@ -125,7 +124,7 @@ pub fn parse_mdns_endpoint_info(encoded_str: &str) -> Result<(DeviceType, String
 }
 
 pub async fn stream_read_exact(
-    socket: &mut TcpStream,
+    socket: &mut (impl tokio::io::AsyncRead + Unpin),
     buf: &mut [u8],
 ) -> Result<(), anyhow::Error> {
     match socket.read_exact(buf).await {

@@ -16,6 +16,10 @@ pub use ble::*;
 mod blea;
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 pub use blea::*;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+mod bluetooth;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub use bluetooth::*;
 mod inbound;
 pub use inbound::*;
 pub(crate) mod info;
@@ -27,6 +31,8 @@ pub use mdns::*;
 mod outbound;
 pub use outbound::*;
 mod plain;
+mod socket;
+pub use socket::Socket;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS, PartialEq)]

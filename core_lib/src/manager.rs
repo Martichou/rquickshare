@@ -9,7 +9,7 @@ use ts_rs::TS;
 
 use crate::channel::{ChannelDirection, ChannelMessage, TransferType};
 use crate::errors::AppError;
-use crate::hdl::{InboundRequest, OutboundPayload, OutboundRequest, State};
+use crate::hdl::{InboundRequest, OutboundPayload, OutboundRequest, Socket, State};
 use crate::utils::RemoteDeviceInfo;
 
 const INNER_NAME: &str = "TcpServer";
@@ -90,7 +90,7 @@ impl TcpServer {
                             let csender = self.sender.clone();
 
                             tokio::spawn(async move {
-                                let mut ir = InboundRequest::new(socket, remote_addr.to_string(), csender);
+                                let mut ir = InboundRequest::new(socket.into(), remote_addr.to_string(), csender);
 
                                 loop {
                                     // A device that went away without a word would
@@ -142,6 +142,18 @@ impl TcpServer {
         Ok(())
     }
 
+    /// `addr` is as discovery gave it: `ip:port`, or `bt:` and an address.
+    async fn open(addr: &str) -> Result<Socket, anyhow::Error> {
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        if let Some(address) = addr.strip_prefix(crate::hdl::PREFIX) {
+            return Ok(Socket::Bluetooth(
+                crate::hdl::BluetoothSocket::connect(address).await?,
+            ));
+        }
+        let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await??;
+        Ok(stream.into())
+    }
+
     /// Sends `si`, and returns once the transfer is over. Its progress and its
     /// outcome go to `sender`, but for a failure, which is returned. It needs no
     /// running server.
@@ -152,7 +164,7 @@ impl TcpServer {
         si: SendInfo,
     ) -> Result<(), anyhow::Error> {
         debug!("{INNER_NAME}: Connecting to: {}", si.addr);
-        let socket = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&si.addr)).await??;
+        let socket = Self::open(&si.addr).await?;
 
         let mut or = OutboundRequest::new(
             endpoint_id,
