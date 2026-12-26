@@ -6,9 +6,6 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::anyhow;
 use channel::ChannelMessage;
-#[cfg(all(feature = "experimental", target_os = "linux"))]
-use hdl::BleAdvertiser;
-use hdl::MDnsDiscovery;
 use once_cell::sync::Lazy;
 use rand::distr::Alphanumeric;
 use rand::Rng;
@@ -20,7 +17,6 @@ use tokio_util::task::TaskTracker;
 #[cfg(feature = "experimental")]
 use crate::hdl::BleListener;
 use crate::hdl::MDnsServer;
-use crate::manager::TcpServer;
 
 pub mod channel;
 mod errors;
@@ -28,8 +24,13 @@ mod hdl;
 mod manager;
 mod utils;
 
-pub use hdl::{EndpointInfo, OutboundPayload, State, Visibility};
-pub use manager::SendInfo;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub use hdl::BleAdvertiser;
+pub use hdl::{
+    EndpointInfo, MDnsDiscovery, OutboundPayload, State, TextPayloadType, TransferMetadata,
+    Visibility,
+};
+pub use manager::{SendInfo, TcpServer};
 pub use utils::DeviceType;
 
 pub mod sharing_nearby {
@@ -49,6 +50,19 @@ pub mod location_nearby_connections {
 }
 
 static CUSTOM_DOWNLOAD: Lazy<RwLock<Option<PathBuf>>> = Lazy::new(|| RwLock::new(None));
+
+static DEVICE_NAME: Lazy<RwLock<Option<String>>> = Lazy::new(|| RwLock::new(None));
+
+/// The most bytes of a device's name: its length is sent in one byte, and an
+/// mDNS TXT entry holds 255 bytes, with the name in base64 among others.
+const DEVICE_NAME_MAX_BYTES: usize = 128;
+
+/// The name other devices show: the one set, else the host's.
+pub(crate) fn device_name() -> String {
+    let set = DEVICE_NAME.read().unwrap().clone();
+    set.or_else(|| sys_metrics::host::get_hostname().ok())
+        .unwrap_or_else(|| "Unknown device".into())
+}
 
 #[derive(Debug)]
 pub struct RQS {
@@ -85,7 +99,7 @@ impl RQS {
         let mut guard = CUSTOM_DOWNLOAD.write().unwrap();
         *guard = download_path;
 
-        let (message_sender, _) = broadcast::channel(50);
+        let (message_sender, _) = broadcast::channel(1024);
         let (ble_sender, _) = broadcast::channel(5);
 
         // Define default visibility as per the args inside the new()
@@ -136,8 +150,10 @@ impl RQS {
 
         #[cfg(feature = "experimental")]
         {
-            // Don't threat BleListener error as fatal, it's a nice to have.
-            if let Ok(ble) = BleListener::new(self.ble_sender.clone()).await {
+            if let Ok(ble) = BleListener::new(self.ble_sender.clone())
+                .await
+                .inspect_err(|err| warn!("BleListener: {}", err))
+            {
                 let ctk = ctoken.clone();
                 tracker.spawn(async move { ble.run(ctk).await });
             }
@@ -222,6 +238,18 @@ impl RQS {
 
         self.ctoken = None;
         self.tracker = None;
+    }
+
+    /// Sets the name other devices show, from the next `run` on. `None`: the
+    /// host's name.
+    pub fn set_device_name(name: Option<String>) {
+        let name = name.map(|mut n| {
+            while n.len() > DEVICE_NAME_MAX_BYTES {
+                n.pop();
+            }
+            n
+        });
+        *DEVICE_NAME.write().unwrap() = name;
     }
 
     // Setting None here will resume the default settings

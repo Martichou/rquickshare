@@ -25,6 +25,11 @@ pub struct TransferMetadata {
 
     pub destination: Option<String>,
     pub files: Option<Vec<String>>,
+    /// The size of each of `files`, as the sender announces them.
+    pub sizes: Option<Vec<u64>>,
+    /// Where the files are written, once accepted: a name already taken in
+    /// `destination` is changed.
+    pub paths: Option<Vec<String>>,
 
     pub text_type: Option<TextPayloadType>,
     pub text_description: Option<String>,

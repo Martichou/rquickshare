@@ -9,6 +9,7 @@ use tokio::time::{interval_at, Instant};
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 
+use crate::device_name;
 use crate::utils::{gen_mdns_endpoint_info, gen_mdns_name, DeviceType};
 
 const INNER_NAME: &str = "MDnsServer";
@@ -126,6 +127,7 @@ impl MDnsServer {
         if let Ok(event) = receiver.recv() {
             info!("MDnsServer: service unregistered: {:?}", &event);
         }
+        let _ = self.daemon.shutdown();
 
         Ok(())
     }
@@ -136,15 +138,16 @@ impl MDnsServer {
         device_type: DeviceType,
     ) -> Result<ServiceInfo, anyhow::Error> {
         let name = gen_mdns_name(endpoint_id);
-        let hostname = sys_metrics::host::get_hostname()?;
-        info!("Broadcasting with: {hostname}");
-        let endpoint_info = gen_mdns_endpoint_info(device_type as u8, &hostname);
+        let device_name = device_name();
+        info!("Broadcasting with: {device_name}");
+        let endpoint_info = gen_mdns_endpoint_info(device_type as u8, &device_name);
 
         let properties = [("n", endpoint_info)];
         let si = ServiceInfo::new(
             "_FC9F5ED42C8A._tcp.local.",
             &name,
-            &hostname,
+            // The host's record: ASCII, unlike the device's name.
+            &format!("{name}.local."),
             "",
             service_port,
             &properties[..],

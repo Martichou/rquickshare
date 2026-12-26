@@ -28,6 +28,19 @@ impl BleAdvertiser {
         })
     }
 
+    /// As `new`, but leaves Bluetooth as it is: an error if it is off.
+    pub async fn if_powered() -> Result<Self, anyhow::Error> {
+        let session = bluer::Session::new().await?;
+        let adapter = session.default_adapter().await?;
+        if !adapter.is_powered().await? {
+            return Err(anyhow::anyhow!("Bluetooth is off"));
+        }
+
+        Ok(Self {
+            adapter: Arc::new(adapter),
+        })
+    }
+
     pub async fn run(&self, ctk: CancellationToken) -> Result<(), anyhow::Error> {
         info!(
             "{INNER_NAME}: advertising on Bluetooth adapter {} with address {}",
