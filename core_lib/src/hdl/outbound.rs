@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
@@ -24,11 +24,19 @@ use super::plain::skip_plain_frame;
 use super::{InnerState, Socket, State, TextPayloadInfo};
 use crate::channel::{ChannelAction, ChannelDirection, ChannelMessage};
 use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::upgrade_path_info::Medium;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
+    ClientIntroduction, EventType, UpgradePathInfo,
+};
 use crate::location_nearby_connections::connection_response_frame::ResponseStatus;
 use crate::location_nearby_connections::payload_transfer_frame::{
     payload_header, PacketType, PayloadChunk, PayloadHeader,
 };
-use crate::location_nearby_connections::{KeepAliveFrame, OfflineFrame, PayloadTransferFrame};
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+use crate::location_nearby_connections::BandwidthUpgradeNegotiationFrame;
+use crate::location_nearby_connections::{
+    KeepAliveFrame, MediumMetadata, OfflineFrame, PayloadTransferFrame,
+};
 use crate::securegcm::ukey2_alert::AlertType;
 use crate::securegcm::ukey2_client_init::CipherCommitment;
 use crate::securegcm::{
@@ -52,6 +60,9 @@ use crate::{device_name, location_nearby_connections, sharing_nearby};
 type HmacSha256 = Hmac<Sha256>;
 
 const SANE_FRAME_LENGTH: i32 = 5 * 1024 * 1024;
+/// Each step of moving to another medium.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+const UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
 const SANITY_DURATION: Duration = Duration::from_micros(10);
 
 #[derive(Debug, Deserialize, Serialize, TS)]
@@ -70,6 +81,65 @@ pub struct OutboundRequest {
     sender: Sender<ChannelMessage>,
     receiver: Receiver<ChannelMessage>,
     payload: OutboundPayload,
+    /// Whether the receiver may offer its own Wi-Fi network.
+    can_upgrade: bool,
+    /// Whether the network in use may be left for it.
+    #[cfg_attr(not(feature = "experimental"), allow(dead_code))]
+    leave_wifi: bool,
+    deferred: VecDeque<OfflineFrame>,
+    /// The receiver's Wi-Fi network, once the connection is there.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    hotspot: Option<super::hotspot::Hotspot>,
+}
+
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+fn negotiation(frame: BandwidthUpgradeNegotiationFrame) -> OfflineFrame {
+    OfflineFrame {
+        version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+        v1: Some(location_nearby_connections::V1Frame {
+            r#type: Some(
+                location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation
+                    .into(),
+            ),
+            bandwidth_upgrade_negotiation: Some(frame),
+            ..Default::default()
+        }),
+    }
+}
+
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+fn event(event: EventType) -> OfflineFrame {
+    negotiation(BandwidthUpgradeNegotiationFrame {
+        event_type: Some(event.into()),
+        ..Default::default()
+    })
+}
+
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+fn event_of(frame: &OfflineFrame) -> Option<EventType> {
+    let negotiation = frame.v1.as_ref()?.bandwidth_upgrade_negotiation.as_ref()?;
+    Some(negotiation.event_type())
+}
+
+async fn write_frame(socket: &mut Socket, data: &[u8]) -> std::io::Result<()> {
+    let mut frame = Vec::with_capacity(data.len() + 4);
+    frame.extend((data.len() as u32).to_be_bytes());
+    frame.extend(data);
+    socket.write_all(&frame).await?;
+    socket.flush().await
+}
+
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+async fn read_frame(socket: &mut Socket) -> Result<Vec<u8>, anyhow::Error> {
+    let mut length = [0; 4];
+    stream_read_exact(socket, &mut length).await?;
+    let length = u32::from_be_bytes(length);
+    if length > SANE_FRAME_LENGTH as u32 {
+        return Err(anyhow!("Message length too big"));
+    }
+    let mut data = vec![0; length as usize];
+    stream_read_exact(socket, &mut data).await?;
+    Ok(data)
 }
 
 impl OutboundRequest {
@@ -80,6 +150,8 @@ impl OutboundRequest {
         sender: Sender<ChannelMessage>,
         payload: OutboundPayload,
         rdi: RemoteDeviceInfo,
+        can_upgrade: bool,
+        leave_wifi: bool,
     ) -> Self {
         let receiver = sender.subscribe();
         let files = match &payload {
@@ -107,6 +179,11 @@ impl OutboundRequest {
             sender,
             receiver,
             payload,
+            can_upgrade,
+            leave_wifi,
+            deferred: VecDeque::new(),
+            #[cfg(all(feature = "experimental", target_os = "linux"))]
+            hotspot: None,
         }
     }
 
@@ -230,6 +307,19 @@ impl OutboundRequest {
 
     pub async fn send_connection_request(&mut self) -> Result<(), anyhow::Error> {
         let device_name = device_name();
+        let mut mediums = vec![if self.socket.is_bluetooth() {
+            Medium::Bluetooth.into()
+        } else {
+            Medium::WifiLan.into()
+        }];
+        let mut medium_metadata = None;
+        if self.can_upgrade {
+            mediums.push(Medium::WifiHotspot.into());
+            medium_metadata = Some(MediumMetadata {
+                supports_5_ghz: Some(true),
+                ..Default::default()
+            });
+        }
         let request = location_nearby_connections::OfflineFrame {
             version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
             v1: Some(location_nearby_connections::V1Frame {
@@ -246,11 +336,8 @@ impl OutboundRequest {
                         }
                         .serialize(),
                     ),
-                    mediums: vec![if self.socket.is_bluetooth() {
-                        Medium::Bluetooth.into()
-                    } else {
-                        Medium::WifiLan.into()
-                    }],
+                    mediums,
+                    medium_metadata,
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -433,6 +520,17 @@ impl OutboundRequest {
         &mut self,
         smsg: &SecureMessage,
     ) -> Result<(), anyhow::Error> {
+        let offline = self.decrypt(smsg).await?;
+        self.process_offline_frame(offline).await?;
+        // Those that came while the connection moved to another medium.
+        while let Some(offline) = self.deferred.pop_front() {
+            self.process_offline_frame(offline).await?;
+        }
+
+        Ok(())
+    }
+
+    async fn decrypt(&mut self, smsg: &SecureMessage) -> Result<OfflineFrame, anyhow::Error> {
         let mut hmac = HmacSha256::new_from_slice(self.state.recv_hmac_key.as_ref().unwrap())?;
         hmac.update(&smsg.header_and_body);
         if !hmac
@@ -462,7 +560,10 @@ impl OutboundRequest {
             ));
         }
 
-        let offline = location_nearby_connections::OfflineFrame::decode(d2d_msg.message())?;
+        Ok(OfflineFrame::decode(d2d_msg.message())?)
+    }
+
+    async fn process_offline_frame(&mut self, offline: OfflineFrame) -> Result<(), anyhow::Error> {
         let v1_frame = offline
             .v1
             .as_ref()
@@ -543,11 +644,141 @@ impl OutboundRequest {
                 trace!("Sending keepalive");
                 self.send_keepalive(true).await?;
             }
+            #[cfg(all(feature = "experimental", target_os = "linux"))]
+            location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation => {
+                let info = v1_frame
+                    .bandwidth_upgrade_negotiation
+                    .as_ref()
+                    .filter(|n| n.event_type() == EventType::UpgradePathAvailable)
+                    .and_then(|n| n.upgrade_path_info.clone());
+                if let Some(info) = info {
+                    self.upgrade(info).await?;
+                }
+            }
             _ => {
-                error!("Unhandled offline frame encrypted: {:?}", offline);
+                // Never its content: it may hold the password of a network.
+                debug!("Unhandled frame of type {:?}", v1_frame.r#type);
             }
         }
 
+        Ok(())
+    }
+
+    /// Moves the connection to the Wi-Fi network that the receiver opened for
+    /// it, if it can be joined. It goes on where it is otherwise.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    async fn upgrade(&mut self, info: UpgradePathInfo) -> Result<(), anyhow::Error> {
+        let joined = match (&info.wifi_hotspot_credentials, self.can_upgrade) {
+            (Some(credentials), true) => super::hotspot::join(credentials, self.leave_wifi).await,
+            _ => Err(anyhow!("medium {:?} was not asked for", info.medium())),
+        };
+        let introduced = match joined {
+            Ok((stream, hotspot)) => self
+                .introduce(stream.into(), info.supports_client_introduction_ack())
+                .await
+                .map(|socket| (socket, hotspot)),
+            Err(e) => Err(e),
+        };
+        let (socket, hotspot) = match introduced {
+            Ok(introduced) => introduced,
+            Err(e) => {
+                info!("Staying on this connection: {e}");
+                let failure = negotiation(BandwidthUpgradeNegotiationFrame {
+                    event_type: Some(EventType::UpgradeFailure.into()),
+                    // Which one, without its password.
+                    upgrade_path_info: Some(UpgradePathInfo {
+                        medium: info.medium,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+                return self.encrypt_and_send(&failure).await;
+            }
+        };
+
+        self.switch_to(socket).await?;
+        self.hotspot = Some(hotspot);
+        info!("The transfer goes on over Wi-Fi");
+        Ok(())
+    }
+
+    /// Goes on with `socket`, once all that was sent on the current connection
+    /// has been read.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    async fn switch_to(&mut self, mut socket: Socket) -> Result<(), anyhow::Error> {
+        // Both sides say that nothing more comes here, then that they know.
+        self.encrypt_and_send(&event(EventType::LastWriteToPriorChannel))
+            .await?;
+        tokio::time::timeout(UPGRADE_TIMEOUT, self.drain())
+            .await
+            .map_err(|_| anyhow!("The device did not follow to its Wi-Fi network"))??;
+        let goodbye = OfflineFrame {
+            version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+            v1: Some(location_nearby_connections::V1Frame {
+                r#type: Some(
+                    location_nearby_connections::v1_frame::FrameType::Disconnection.into(),
+                ),
+                disconnection: Some(Default::default()),
+                ..Default::default()
+            }),
+        };
+        // It may have closed it already.
+        let _ = write_frame(&mut self.socket, &goodbye.encode_to_vec()).await;
+        std::mem::swap(&mut self.socket, &mut socket);
+        Ok(())
+    }
+
+    /// Says on the new connection whose it is. Not encrypted, unlike what
+    /// follows.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    async fn introduce(&self, mut socket: Socket, ack: bool) -> Result<Socket, anyhow::Error> {
+        let introduction = negotiation(BandwidthUpgradeNegotiationFrame {
+            event_type: Some(EventType::ClientIntroduction.into()),
+            client_introduction: Some(ClientIntroduction {
+                endpoint_id: Some(String::from_utf8_lossy(&self.endpoint_id).to_string()),
+                supports_disabling_encryption: Some(false),
+            }),
+            ..Default::default()
+        });
+        tokio::time::timeout(UPGRADE_TIMEOUT, async {
+            write_frame(&mut socket, &introduction.encode_to_vec()).await?;
+            if ack {
+                let frame = OfflineFrame::decode(&*read_frame(&mut socket).await?)?;
+                if event_of(&frame) != Some(EventType::ClientIntroductionAck) {
+                    return Err(anyhow!("the introduction was not understood"));
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| anyhow!("no answer to the introduction"))??;
+        Ok(socket)
+    }
+
+    /// Reads what is left on the connection, for later.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    async fn drain(&mut self) -> Result<(), anyhow::Error> {
+        let (mut last, mut safe) = (false, false);
+        while !(last && safe) {
+            let data = read_frame(&mut self.socket).await?;
+            let smsg = match SecureMessage::decode(&*data) {
+                Ok(smsg) => smsg,
+                Err(e) => {
+                    skip_plain_frame(&data, e)?;
+                    continue;
+                }
+            };
+            let offline = self.decrypt(&smsg).await?;
+            match event_of(&offline) {
+                Some(EventType::LastWriteToPriorChannel) => {
+                    last = true;
+                    self.encrypt_and_send(&event(EventType::SafeToClosePriorChannel))
+                        .await?;
+                }
+                Some(EventType::SafeToClosePriorChannel) => safe = true,
+                _ => self.deferred.push_back(offline),
+            }
+        }
         Ok(())
     }
 
@@ -1306,22 +1537,7 @@ impl OutboundRequest {
     }
 
     async fn send_frame(&mut self, data: Vec<u8>) -> Result<(), anyhow::Error> {
-        let length = data.len();
-
-        // Prepare length prefix in big-endian format
-        let length_bytes = [
-            (length >> 24) as u8,
-            (length >> 16) as u8,
-            (length >> 8) as u8,
-            length as u8,
-        ];
-
-        let mut prefixed_length = Vec::with_capacity(length + 4);
-        prefixed_length.extend_from_slice(&length_bytes);
-        prefixed_length.extend_from_slice(&data);
-
-        self.socket.write_all(&prefixed_length).await?;
-        self.socket.flush().await?;
+        write_frame(&mut self.socket, &data).await?;
 
         Ok(())
     }
@@ -1372,5 +1588,118 @@ impl OutboundRequest {
         // some spare time to process channel's message. Otherwise it
         // get spammed by new requests. Currently set to 10 micro secs.
         tokio::time::sleep(SANITY_DURATION).await;
+    }
+}
+
+#[cfg(all(test, feature = "experimental", target_os = "linux"))]
+mod tests {
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+
+    async fn pair() -> (Socket, Socket) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connect = TcpStream::connect(listener.local_addr().unwrap());
+        let (a, b) = tokio::join!(connect, listener.accept());
+        (a.unwrap().into(), b.unwrap().0.into())
+    }
+
+    /// One side of a connection after the key exchange, with these keys.
+    fn side(socket: Socket, sends: u8, receives: u8) -> OutboundRequest {
+        let rdi = RemoteDeviceInfo {
+            name: String::new(),
+            device_type: DeviceType::Unknown,
+        };
+        let mut side = OutboundRequest::new(
+            *b"AB12",
+            socket,
+            "test".into(),
+            tokio::sync::broadcast::channel(16).0,
+            OutboundPayload::Files(vec![]),
+            rdi,
+            true,
+            false,
+        );
+        side.state.encrypt_key = Some(vec![sends; 32]);
+        side.state.send_hmac_key = Some(vec![sends + 1; 32]);
+        side.state.decrypt_key = Some(vec![receives; 32]);
+        side.state.recv_hmac_key = Some(vec![receives + 1; 32]);
+        side
+    }
+
+    async fn receive(side: &mut OutboundRequest) -> OfflineFrame {
+        let data = read_frame(&mut side.socket).await.unwrap();
+        side.decrypt(&SecureMessage::decode(&*data).unwrap())
+            .await
+            .unwrap()
+    }
+
+    fn keep_alive() -> OfflineFrame {
+        OfflineFrame {
+            version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+            v1: Some(location_nearby_connections::V1Frame {
+                r#type: Some(location_nearby_connections::v1_frame::FrameType::KeepAlive.into()),
+                keep_alive: Some(KeepAliveFrame { ack: Some(false) }),
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_moves_without_losing_a_frame() {
+        let (old, phone_old) = pair().await;
+        let (new, mut phone_new) = pair().await;
+        let mut computer = side(old, 1, 3);
+        let mut phone = side(phone_old, 3, 1);
+
+        let phone = async {
+            let intro = OfflineFrame::decode(&*read_frame(&mut phone_new).await.unwrap()).unwrap();
+            assert_eq!(event_of(&intro), Some(EventType::ClientIntroduction));
+            let ack = event(EventType::ClientIntroductionAck).encode_to_vec();
+            write_frame(&mut phone_new, &ack).await.unwrap();
+            // On its way when the connection moves.
+            phone.encrypt_and_send(&keep_alive()).await.unwrap();
+            for (says, hears) in [
+                (
+                    EventType::LastWriteToPriorChannel,
+                    EventType::LastWriteToPriorChannel,
+                ),
+                (
+                    EventType::SafeToClosePriorChannel,
+                    EventType::SafeToClosePriorChannel,
+                ),
+            ] {
+                phone.encrypt_and_send(&event(says)).await.unwrap();
+                assert_eq!(event_of(&receive(&mut phone).await), Some(hears));
+            }
+            // Not encrypted.
+            let goodbye = read_frame(&mut phone.socket).await.unwrap();
+            assert!(OfflineFrame::decode(&*goodbye).is_ok());
+
+            phone.socket = phone_new;
+            phone.encrypt_and_send(&keep_alive()).await.unwrap();
+            receive(&mut phone).await
+        };
+        let computer = async {
+            let new = computer.introduce(new, true).await.unwrap();
+            computer.switch_to(new).await.unwrap();
+            assert_eq!(computer.deferred.len(), 1);
+            // The numbers of the frames go on.
+            assert_eq!(receive(&mut computer).await, keep_alive());
+            computer.encrypt_and_send(&keep_alive()).await.unwrap();
+        };
+        let (got, ()) = tokio::join!(phone, computer);
+        assert_eq!(got, keep_alive());
+    }
+
+    #[tokio::test]
+    async fn an_offer_that_was_not_asked_for_is_declined() {
+        let (ours, theirs) = pair().await;
+        let mut computer = side(ours, 1, 3);
+        let mut phone = side(theirs, 3, 1);
+        computer.can_upgrade = false;
+        computer.upgrade(UpgradePathInfo::default()).await.unwrap();
+        let answer = receive(&mut phone).await;
+        assert_eq!(event_of(&answer), Some(EventType::UpgradeFailure));
     }
 }

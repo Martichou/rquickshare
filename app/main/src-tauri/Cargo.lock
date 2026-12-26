@@ -4297,6 +4297,7 @@ dependencies = [
  "tracing-subscriber",
  "ts-rs",
  "uuid",
+ "zbus 5.2.0",
 ]
 
 [[package]]

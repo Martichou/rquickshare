@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use rqs_lib::RQS;
+use rqs_lib::{FasterRoute, RQS};
 use zbus::interface;
 use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
@@ -120,6 +120,32 @@ impl Service {
         peers
             .map(|(id, p)| (id, p.name, p.kind.to_owned()))
             .collect()
+    }
+
+    /// How a transfer to a device goes: `network`, over that shared with it;
+    /// `hotspot`, over a Wi-Fi network that it opens; `leaving-wifi`, the same
+    /// if `MayLeaveWifi` is called, else over Bluetooth, which is slow;
+    /// `bluetooth`.
+    async fn route(&self, receiver: &str) -> Result<&'static str, Error> {
+        if self.browsing.peer(receiver).is_none() {
+            return Err(Error::UnknownPeer(format!(
+                "No device {receiver:?} was found."
+            )));
+        }
+        if !receiver.starts_with(rqs_lib::BLUETOOTH_PREFIX) {
+            return Ok("network");
+        }
+        Ok(match rqs_lib::faster_route().await {
+            FasterRoute::Hotspot => "hotspot",
+            FasterRoute::LeavingWifi => "leaving-wifi",
+            FasterRoute::None => "bluetooth",
+        })
+    }
+
+    /// Lets the caller's next transfer leave the Wi-Fi network in use, until
+    /// it ends.
+    fn may_leave_wifi(&self, #[zbus(header)] header: Header<'_>) {
+        self.sending.may_leave_wifi(&client(&header));
     }
 
     /// Sends files, each a name and a file opened for reading, to a device

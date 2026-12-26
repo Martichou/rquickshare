@@ -44,13 +44,14 @@ tokio-util = { version = "0.7", features = ["rt"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ts-rs = { version = "10.0", features = ["serde-compat", "uuid-impl", "chrono-impl"] }
 uuid = "1.15"
+zbus = { version = "5", default-features = false, features = ["tokio"], optional = true }
 
 [build-dependencies]
 prost-build = "0.13"
 
 [features]
 default = ["experimental"]
-experimental = ["bluer", "btleplug"]
+experimental = ["bluer", "btleplug", "zbus"]
 
 [profile.release]
 lto = true

@@ -31,6 +31,8 @@ When the port is in use, it takes another one.
 | `Stop()` | Stop being visible. Accepted transfers go on |
 | `Browse(u seconds)` | Look for devices, 120 s at most; 0: done |
 | `Peers() → a(sss)` | The devices found: id, name, kind |
+| `Route(s receiver) → s` | How a transfer to it would go: `network`, `hotspot` (a Wi-Fi network the receiver opens), `leaving-wifi` (the same if `MayLeaveWifi` is called, else Bluetooth) or `bluetooth` |
+| `MayLeaveWifi()` | Lets the caller's next transfer leave the Wi-Fi network in use until it ends |
 | `Send(a(sh) files, s receiver) → t` | Send files, each a name and an open file |
 | `SendUrl(s url, s receiver) → t` | Send a web link |
 | `Cancel(t id)` | Cancel one's own transfer |
@@ -54,3 +56,7 @@ busctl --user call dev.mandre.rquickshare.Service /dev/mandre/rquickshare/Servic
   dev.mandre.rquickshare.Share1 SetVisible us 600 "$HOME/Downloads"
 busctl --user monitor dev.mandre.rquickshare.Service
 ```
+
+## Devices on no shared network
+
+They are found and reached over Bluetooth, which is slow. The receiver may then open a Wi-Fi network for the transfer, joined through NetworkManager. To stay on the current network meanwhile, the card has to take two connections (`iw list`), and `rquickshare-wifi@.service`, a system unit, adds an interface for the second. A polkit rule lets whoever sits at the computer start it. Both are installed when `PREFIX` is outside the home folder.

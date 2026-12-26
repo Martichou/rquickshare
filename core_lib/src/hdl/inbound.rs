@@ -1379,7 +1379,7 @@ mod tests {
         let _other = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
-        let socket = listener.accept().await.unwrap().0;
+        let socket = listener.accept().await.unwrap().0.into();
         let sender = tokio::sync::broadcast::channel(16).0;
         let mut request = InboundRequest::new(socket, "test".into(), sender);
 

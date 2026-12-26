@@ -25,7 +25,7 @@ mod manager;
 mod utils;
 
 #[cfg(all(feature = "experimental", target_os = "linux"))]
-pub use hdl::{endpoint_tag, BleAdvertiser, BluetoothDiscovery};
+pub use hdl::{endpoint_tag, BleAdvertiser, BluetoothDiscovery, BLUETOOTH_PREFIX};
 pub use hdl::{
     EndpointInfo, MDnsDiscovery, OutboundPayload, State, TextPayloadType, TransferMetadata,
     Visibility,
@@ -81,12 +81,39 @@ pub struct RQS {
 
     port_number: Option<u32>,
 
+    /// Whether to receive over Bluetooth too.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    bluetooth: bool,
+
     pub message_sender: broadcast::Sender<ChannelMessage>,
 }
 
 impl Default for RQS {
     fn default() -> Self {
         Self::new(Visibility::Visible, None, None)
+    }
+}
+
+/// How a transfer to a device found over Bluetooth can get faster.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FasterRoute {
+    /// Over a Wi-Fi network of the receiver's, without leaving another.
+    Hotspot,
+    /// The same, but the network in use has to be left meanwhile.
+    LeavingWifi,
+    /// Not at all.
+    None,
+}
+
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub async fn faster_route() -> FasterRoute {
+    if hdl::hotspot::can_join().await {
+        FasterRoute::Hotspot
+    } else if hdl::hotspot::could_leave().await {
+        FasterRoute::LeavingWifi
+    } else {
+        FasterRoute::None
     }
 }
 
@@ -114,8 +141,18 @@ impl RQS {
             visibility_receiver,
             ble_sender,
             port_number,
+            #[cfg(all(feature = "experimental", target_os = "linux"))]
+            bluetooth: false,
             message_sender,
         }
+    }
+
+    /// Receives over Bluetooth too, whenever it is on: the computer then shows
+    /// its endpoint in its Bluetooth name, until it stops.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    pub fn with_bluetooth(mut self) -> Self {
+        self.bluetooth = true;
+        self
     }
 
     pub async fn run(
@@ -157,6 +194,16 @@ impl RQS {
                 let ctk = ctoken.clone();
                 tracker.spawn(async move { ble.run(ctk).await });
             }
+        }
+
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        if self.bluetooth {
+            let server = hdl::BluetoothServer::new(
+                endpoint_id[..4].try_into()?,
+                self.message_sender.clone(),
+            );
+            let ctk = ctoken.clone();
+            tracker.spawn(async move { server.run(ctk).await });
         }
 
         // Start MDnsServer in own "task"

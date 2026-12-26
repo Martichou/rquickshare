@@ -20,6 +20,8 @@ pub use blea::*;
 mod bluetooth;
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 pub use bluetooth::*;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub(crate) mod hotspot;
 mod inbound;
 pub use inbound::*;
 pub(crate) mod info;

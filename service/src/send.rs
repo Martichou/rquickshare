@@ -43,6 +43,8 @@ pub struct Sending {
     next: AtomicU64,
     /// The client that asked for each transfer, and what cancels it.
     running: Mutex<HashMap<u64, (String, CancellationToken)>>,
+    /// The clients whose next transfer may leave the Wi-Fi network in use.
+    leaving: Mutex<HashSet<String>>,
 }
 
 pub enum Content {
@@ -66,7 +68,12 @@ impl Sending {
             signals,
             next: AtomicU64::new(1),
             running: Mutex::default(),
+            leaving: Mutex::default(),
         })
+    }
+
+    pub fn may_leave_wifi(&self, client: &str) {
+        self.leaving.lock().unwrap().insert(client.to_owned());
     }
 
     /// Starts sending to the device at `addr`. `None`: too many transfers.
@@ -77,6 +84,7 @@ impl Sending {
         addr: &str,
         name: String,
     ) -> Option<u64> {
+        let leave_wifi = self.leaving.lock().unwrap().remove(client);
         let mut running = self.running.lock().unwrap();
         if running.len() >= MAX_TRANSFERS {
             return None;
@@ -89,6 +97,7 @@ impl Sending {
             id: LIB_ID.into(),
             name,
             addr: addr.to_owned(),
+            leave_wifi,
             ob: match &content {
                 Content::Files(staged) => OutboundPayload::Files(staged.paths.clone()),
                 Content::Url(url) => OutboundPayload::Url(url.clone()),

@@ -131,7 +131,8 @@ impl Receiving {
     }
 
     async fn start(self: &Arc<Self>, client: &str, folder: &Path) -> Result<Run, anyhow::Error> {
-        let new = |port| RQS::new(Visibility::Visible, port, Some(folder.to_path_buf()));
+        let new =
+            |port| RQS::new(Visibility::Visible, port, Some(folder.to_path_buf())).with_bluetooth();
         let mut rqs = new(Some(PORT));
         let mut events = rqs.message_sender.subscribe();
         if let Err(e) = rqs.run().await {

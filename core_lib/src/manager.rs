@@ -27,6 +27,10 @@ pub struct SendInfo {
     pub name: String,
     pub addr: String,
     pub ob: OutboundPayload,
+    /// Whether the Wi-Fi network in use may be left meanwhile, if the
+    /// receiver's own can't be joined beside it.
+    #[serde(default)]
+    pub leave_wifi: bool,
 }
 
 pub struct TcpServer {
@@ -86,49 +90,11 @@ impl TcpServer {
                     match r {
                         Ok((socket, remote_addr)) => {
                             trace!("{INNER_NAME}: new client: {remote_addr}");
-                            let esender = self.sender.clone();
-                            let csender = self.sender.clone();
-
-                            tokio::spawn(async move {
-                                let mut ir = InboundRequest::new(socket.into(), remote_addr.to_string(), csender);
-
-                                loop {
-                                    // A device that went away without a word would
-                                    // otherwise be waited for forever. While the user
-                                    // is asked, the sender decides how long it waits.
-                                    let handled = if ir.state.state == State::WaitingForUserConsent {
-                                        ir.handle().await
-                                    } else {
-                                        tokio::time::timeout(IDLE_TIMEOUT, ir.handle())
-                                            .await
-                                            .unwrap_or_else(|e| Err(e.into()))
-                                    };
-                                    match handled {
-                                        Ok(_) => {},
-                                        Err(e) => match e.downcast_ref() {
-                                            Some(AppError::NotAnError) => break,
-                                            None => {
-                                                if ir.state.state == State::Initial {
-                                                    break;
-                                                }
-
-                                                if ir.state.state != State::Finished {
-                                                    let _ = esender.send(ChannelMessage {
-                                                        id: remote_addr.to_string(),
-                                                        direction: ChannelDirection::LibToFront,
-                                                        rtype: Some(TransferType::Inbound),
-                                                        state: Some(State::Disconnected),
-                                                        ..Default::default()
-                                                    });
-                                                }
-                                                error!("{INNER_NAME}: error while handling client: {e} ({:?})", ir.state.state);
-                                                break;
-                                            }
-                                        },
-                                    }
-                                }
-                                ir.remove_incomplete_files();
-                            });
+                            tokio::spawn(receive(
+                                socket.into(),
+                                remote_addr.to_string(),
+                                self.sender.clone(),
+                            ));
                         },
                         Err(err) => {
                             error!("{INNER_NAME}: error accepting: {}", err);
@@ -145,7 +111,7 @@ impl TcpServer {
     /// `addr` is as discovery gave it: `ip:port`, or `bt:` and an address.
     async fn open(addr: &str) -> Result<Socket, anyhow::Error> {
         #[cfg(all(feature = "experimental", target_os = "linux"))]
-        if let Some(address) = addr.strip_prefix(crate::hdl::PREFIX) {
+        if let Some(address) = addr.strip_prefix(crate::hdl::BLUETOOTH_PREFIX) {
             return Ok(Socket::Bluetooth(
                 crate::hdl::BluetoothSocket::connect(address).await?,
             ));
@@ -165,6 +131,16 @@ impl TcpServer {
     ) -> Result<(), anyhow::Error> {
         debug!("{INNER_NAME}: Connecting to: {}", si.addr);
         let socket = Self::open(&si.addr).await?;
+        // Over the network it is fast enough already.
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        let can_upgrade =
+            socket.is_bluetooth() && (si.leave_wifi || crate::hdl::hotspot::can_join().await);
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        let leave_wifi = si.leave_wifi;
+        #[cfg(not(all(feature = "experimental", target_os = "linux")))]
+        let leave_wifi = false;
+        #[cfg(not(all(feature = "experimental", target_os = "linux")))]
+        let can_upgrade = false;
 
         let mut or = OutboundRequest::new(
             endpoint_id,
@@ -176,6 +152,8 @@ impl TcpServer {
                 device_type: crate::DeviceType::Unknown,
                 name: si.name,
             },
+            can_upgrade,
+            leave_wifi,
         );
 
         // Send connection request
@@ -211,4 +189,45 @@ impl TcpServer {
 
         Ok(())
     }
+}
+
+/// Receives what the device behind `socket` sends, until it is done. `id` names
+/// the connection.
+pub(crate) async fn receive(socket: Socket, id: String, sender: Sender<ChannelMessage>) {
+    let mut ir = InboundRequest::new(socket, id.clone(), sender.clone());
+
+    loop {
+        // A device that went away without a word would otherwise be waited for
+        // forever. While the user is asked, the sender decides how long it
+        // waits.
+        let handled = if ir.state.state == State::WaitingForUserConsent {
+            ir.handle().await
+        } else {
+            tokio::time::timeout(IDLE_TIMEOUT, ir.handle())
+                .await
+                .unwrap_or_else(|e| Err(e.into()))
+        };
+        let Err(e) = handled else { continue };
+        if let Some(AppError::NotAnError) = e.downcast_ref() {
+            break;
+        }
+        if ir.state.state == State::Initial {
+            break;
+        }
+        if ir.state.state != State::Finished {
+            let _ = sender.send(ChannelMessage {
+                id,
+                direction: ChannelDirection::LibToFront,
+                rtype: Some(TransferType::Inbound),
+                state: Some(State::Disconnected),
+                ..Default::default()
+            });
+        }
+        error!(
+            "{INNER_NAME}: error while handling client: {e} ({:?})",
+            ir.state.state
+        );
+        break;
+    }
+    ir.remove_incomplete_files();
 }
