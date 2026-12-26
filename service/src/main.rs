@@ -75,7 +75,7 @@ async fn main() -> Result<(), anyhow::Error> {
         .receive_name_owner_changed()
         .await?;
     let clients = (browsing.clone(), receiving.clone(), sending.clone());
-    tokio::spawn(async move {
+    let bus_gone = async move {
         while let Some(change) = left.next().await {
             let Ok(args) = change.args() else { continue };
             if args.new_owner().is_none() {
@@ -85,13 +85,15 @@ async fn main() -> Result<(), anyhow::Error> {
                 Arc::clone(receiving).leave(args.name()).await;
             }
         }
-    });
+    };
     info!("serving {BUS_NAME}");
 
     let mut term = signal(SignalKind::terminate())?;
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
+        // Nobody could stop being visible any more.
+        () = bus_gone => warn!("the session bus went away"),
     }
     sending.cancel_all();
     receiving.stop().await;

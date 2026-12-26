@@ -22,3 +22,5 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 KeyringMode=private
 # Received files are the user's only.
 UMask=0077
+# Each file sent stays open until the transfer ends.
+LimitNOFILE=16384
