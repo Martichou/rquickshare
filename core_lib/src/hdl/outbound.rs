@@ -23,7 +23,7 @@ use tokio::sync::broadcast::{Receiver, Sender};
 use ts_rs::TS;
 
 use super::info::{InternalFileInfo, TransferMetadata};
-use super::{InnerState, State};
+use super::{InnerState, State, TextPayloadInfo};
 use crate::channel::{ChannelAction, ChannelDirection, ChannelMessage};
 use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::upgrade_path_info::Medium;
 use crate::location_nearby_connections::connection_response_frame::ResponseStatus;
@@ -42,13 +42,14 @@ use crate::securemessage::{
     SecureMessage, SigScheme,
 };
 use crate::sharing_nearby::{
-    file_metadata, paired_key_result_frame, FileMetadata, IntroductionFrame,
+    file_metadata, paired_key_result_frame, text_metadata, FileMetadata, IntroductionFrame,
+    TextMetadata,
 };
 use crate::utils::{
     encode_point, gen_ecdsa_keypair, gen_random, hkdf_extract_expand, stream_read_exact,
     to_four_digit_string, DeviceType, RemoteDeviceInfo,
 };
-use crate::{location_nearby_connections, sharing_nearby};
+use crate::{device_name, location_nearby_connections, sharing_nearby};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -59,6 +60,8 @@ const SANITY_DURATION: Duration = Duration::from_micros(10);
 #[ts(export)]
 pub enum OutboundPayload {
     Files(Vec<String>),
+    /// A web link, which opens in the receiver's browser.
+    Url(String),
 }
 
 #[derive(Debug)]
@@ -81,7 +84,10 @@ impl OutboundRequest {
         rdi: RemoteDeviceInfo,
     ) -> Self {
         let receiver = sender.subscribe();
-        let OutboundPayload::Files(files) = &payload;
+        let files = match &payload {
+            OutboundPayload::Files(files) => Some(files.to_owned()),
+            OutboundPayload::Url(_) => None,
+        };
 
         Self {
             endpoint_id,
@@ -95,7 +101,7 @@ impl OutboundRequest {
                 transfer_metadata: Some(TransferMetadata {
                     id: String::from(""),
                     source: Some(rdi),
-                    files: Some(files.to_owned()),
+                    files,
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -219,6 +225,7 @@ impl OutboundRequest {
     }
 
     pub async fn send_connection_request(&mut self) -> Result<(), anyhow::Error> {
+        let device_name = device_name();
         let request = location_nearby_connections::OfflineFrame {
             version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
             v1: Some(location_nearby_connections::V1Frame {
@@ -227,10 +234,10 @@ impl OutboundRequest {
                 ),
                 connection_request: Some(location_nearby_connections::ConnectionRequestFrame {
                     endpoint_id: Some(String::from_utf8_lossy(&self.endpoint_id).to_string()),
-                    endpoint_name: Some(sys_metrics::host::get_hostname()?.into()),
+                    endpoint_name: Some(device_name.clone().into()),
                     endpoint_info: Some(
                         RemoteDeviceInfo {
-                            name: sys_metrics::host::get_hostname()?,
+                            name: device_name,
                             device_type: DeviceType::Laptop,
                         }
                         .serialize(),
@@ -633,8 +640,9 @@ impl OutboundRequest {
 
         let mut file_metadata: Vec<FileMetadata> = vec![];
         let mut transferred_files: HashMap<i64, InternalFileInfo> = HashMap::new();
+        let mut text_metadata: Vec<TextMetadata> = vec![];
+        let mut text_payload = None;
         let mut total_to_send = 0;
-        // TODO - Handle sending Text
         match &self.payload {
             OutboundPayload::Files(files) => {
                 for f in files {
@@ -701,6 +709,18 @@ impl OutboundRequest {
                     total_to_send += fmetadata.size();
                 }
             }
+            OutboundPayload::Url(url) => {
+                let payload_id = rand::rng().random::<i64>();
+                total_to_send = url.len() as u64;
+                text_payload = Some(TextPayloadInfo::Url(payload_id));
+                text_metadata.push(TextMetadata {
+                    text_title: Some(url.clone()),
+                    r#type: Some(text_metadata::Type::Url.into()),
+                    payload_id: Some(payload_id),
+                    size: Some(url.len() as i64),
+                    ..Default::default()
+                });
+            }
         }
 
         self.update_state(
@@ -709,6 +729,7 @@ impl OutboundRequest {
                     tmd.total_bytes = total_to_send;
                 }
                 e.transferred_files = transferred_files;
+                e.text_payload = text_payload;
             },
             false,
         )
@@ -720,6 +741,7 @@ impl OutboundRequest {
                 r#type: Some(sharing_nearby::v1_frame::FrameType::Introduction.into()),
                 introduction: Some(IntroductionFrame {
                     file_metadata,
+                    text_metadata,
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -752,7 +774,11 @@ impl OutboundRequest {
                 )
                 .await;
 
-                // TODO - Handle sending Text
+                if let OutboundPayload::Url(url) = &self.payload {
+                    let url = url.clone();
+                    self.send_text(url).await?;
+                }
+
                 let ids: Vec<i64> = self.state.transferred_files.keys().cloned().collect();
                 info!("We are sending: {:?}", ids);
                 let mut ids_iter = ids.into_iter();
@@ -957,7 +983,7 @@ impl OutboundRequest {
                 );
                 self.update_state(
                     |e| {
-                        e.state = State::Disconnected;
+                        e.state = State::Rejected;
                     },
                     true,
                 )
@@ -978,6 +1004,59 @@ impl OutboundRequest {
                 return Err(anyhow!(crate::errors::AppError::NotAnError));
             }
         }
+
+        Ok(())
+    }
+
+    /// Sends the text announced in the introduction: its bytes, then the empty
+    /// chunk that ends the payload.
+    async fn send_text(&mut self, text: String) -> Result<(), anyhow::Error> {
+        let payload_id = self
+            .state
+            .text_payload
+            .as_ref()
+            .ok_or_else(|| anyhow!("No text was announced"))?
+            .get_i64_value();
+        let size = text.len() as i64;
+
+        for (offset, flags, body) in [(0, 0, text.into_bytes()), (size, 1, vec![])] {
+            let frame = OfflineFrame {
+                version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+                v1: Some(location_nearby_connections::V1Frame {
+                    r#type: Some(
+                        location_nearby_connections::v1_frame::FrameType::PayloadTransfer.into(),
+                    ),
+                    payload_transfer: Some(PayloadTransferFrame {
+                        packet_type: Some(PacketType::Data.into()),
+                        payload_chunk: Some(PayloadChunk {
+                            offset: Some(offset),
+                            flags: Some(flags),
+                            body: Some(body),
+                        }),
+                        payload_header: Some(PayloadHeader {
+                            id: Some(payload_id),
+                            r#type: Some(payload_header::PayloadType::Bytes.into()),
+                            total_size: Some(size),
+                            is_sensitive: Some(false),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            };
+            self.encrypt_and_send(&frame).await?;
+        }
+
+        self.update_state(
+            |e| {
+                if let Some(tmd) = e.transfer_metadata.as_mut() {
+                    tmd.ack_bytes = size as u64;
+                }
+            },
+            true,
+        )
+        .await;
 
         Ok(())
     }
