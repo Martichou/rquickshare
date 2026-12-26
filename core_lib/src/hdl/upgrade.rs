@@ -1,5 +1,7 @@
 //! Moving a connection to another medium: what both sides say.
 
+use std::time::Duration;
+
 use anyhow::anyhow;
 use prost::Message;
 
@@ -11,6 +13,8 @@ use crate::utils::stream_read_exact;
 
 /// More than any frame of a negotiation, or of a transfer.
 const FRAME_MAX: u32 = 5 * 1024 * 1024;
+
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(super) fn negotiation(frame: BandwidthUpgradeNegotiationFrame) -> OfflineFrame {
     OfflineFrame {
@@ -61,4 +65,7 @@ pub(super) async fn say_goodbye(socket: &mut Socket) {
         }),
     };
     let _ = write_frame(socket, &goodbye.encode_to_vec()).await;
+    // Closing at once could take back what the other side hasn't read yet, over
+    // Bluetooth: it closes too, or says something, once it has.
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, read_frame(socket)).await;
 }

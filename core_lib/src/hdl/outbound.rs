@@ -94,6 +94,10 @@ pub struct OutboundRequest {
     #[cfg_attr(not(feature = "experimental"), allow(dead_code))]
     leave_wifi: bool,
     deferred: VecDeque<OfflineFrame>,
+    /// On the receiver's own Wi-Fi network, if it said so there when it offered
+    /// it, over the encrypted connection: frames aren't encrypted by themselves
+    /// any more. The network is, with a password for this transfer.
+    plain: bool,
     /// The receiver's Wi-Fi network, once the connection is there.
     #[cfg(all(feature = "experimental", target_os = "linux"))]
     hotspot: Option<super::hotspot::Hotspot>,
@@ -173,6 +177,7 @@ impl OutboundRequest {
             can_upgrade,
             leave_wifi,
             deferred: VecDeque::new(),
+            plain: false,
             #[cfg(all(feature = "experimental", target_os = "linux"))]
             hotspot: None,
             #[cfg(all(feature = "experimental", target_os = "linux"))]
@@ -292,6 +297,9 @@ impl OutboundRequest {
             }
             _ => {
                 debug!("Handling SecureMessage frame");
+                if let Some(offline) = self.plain_frame(&frame_data) {
+                    return self.process_offline_frame(offline).await;
+                }
                 match SecureMessage::decode(&*frame_data) {
                     Ok(smsg) => self.decrypt_and_process_secure_message(&smsg).await?,
                     Err(e) => skip_plain_frame(&frame_data, e)?,
@@ -674,6 +682,17 @@ impl OutboundRequest {
         Ok(())
     }
 
+    /// A frame that isn't encrypted, where that is how it goes. Not to move
+    /// anywhere else: only an encrypted one may say that.
+    fn plain_frame(&self, data: &[u8]) -> Option<OfflineFrame> {
+        use location_nearby_connections::v1_frame::FrameType;
+
+        let offline = OfflineFrame::decode(data).ok().filter(|_| self.plain)?;
+        let kind = offline.v1.as_ref()?.r#type();
+        (kind != FrameType::BandwidthUpgradeNegotiation && kind != FrameType::Disconnection)
+            .then_some(offline)
+    }
+
     /// Handles what came while a file is sent. False once the receiver has
     /// cancelled.
     async fn hear(&mut self) -> Result<bool, anyhow::Error> {
@@ -688,14 +707,16 @@ impl OutboundRequest {
             }
             let mut data = vec![0u8; length as usize];
             stream_read_exact(&mut self.socket, &mut data).await?;
-            let smsg = match SecureMessage::decode(&*data) {
-                Ok(smsg) => smsg,
-                Err(e) => {
-                    skip_plain_frame(&data, e)?;
-                    continue;
-                }
+            let offline = match self.plain_frame(&data) {
+                Some(offline) => offline,
+                None => match SecureMessage::decode(&*data) {
+                    Ok(smsg) => self.decrypt(&smsg).await?,
+                    Err(e) => {
+                        skip_plain_frame(&data, e)?;
+                        continue;
+                    }
+                },
             };
-            let offline = self.decrypt(&smsg).await?;
             if is_cancel(&offline) {
                 return Ok(false);
             }
@@ -765,7 +786,7 @@ impl OutboundRequest {
         };
         let introduced = match joined {
             Ok((stream, hotspot)) => self
-                .introduce(stream.into(), info.supports_client_introduction_ack())
+                .introduce(stream.into(), &info)
                 .await
                 .map(|socket| (socket, hotspot)),
             Err(e) => Err(e),
@@ -788,6 +809,8 @@ impl OutboundRequest {
         };
 
         self.switch_to(socket).await?;
+        self.plain = info.supports_disabling_encryption();
+        debug!("Frames are encrypted by themselves: {}", !self.plain);
         self.hotspot = Some(hotspot);
         info!("The transfer goes on over Wi-Fi");
         Ok(())
@@ -811,18 +834,23 @@ impl OutboundRequest {
     /// Says on the new connection whose it is. Not encrypted, unlike what
     /// follows.
     #[cfg(all(feature = "experimental", target_os = "linux"))]
-    async fn introduce(&self, mut socket: Socket, ack: bool) -> Result<Socket, anyhow::Error> {
+    async fn introduce(
+        &self,
+        mut socket: Socket,
+        info: &UpgradePathInfo,
+    ) -> Result<Socket, anyhow::Error> {
         let introduction = negotiation(BandwidthUpgradeNegotiationFrame {
             event_type: Some(EventType::ClientIntroduction.into()),
             client_introduction: Some(ClientIntroduction {
                 endpoint_id: Some(String::from_utf8_lossy(&self.endpoint_id).to_string()),
-                supports_disabling_encryption: Some(false),
+                // It is the receiver's choice: it goes by its own offer.
+                supports_disabling_encryption: Some(info.supports_disabling_encryption()),
             }),
             ..Default::default()
         });
         tokio::time::timeout(UPGRADE_TIMEOUT, async {
             write_frame(&mut socket, &introduction.encode_to_vec()).await?;
-            if ack {
+            if info.supports_client_introduction_ack() {
                 let frame = OfflineFrame::decode(&*read_frame(&mut socket).await?)?;
                 if event_of(&frame) != Some(EventType::ClientIntroductionAck) {
                     return Err(anyhow!("the introduction was not understood"));
@@ -1587,6 +1615,9 @@ impl OutboundRequest {
     }
 
     async fn encrypt_and_send(&mut self, frame: &OfflineFrame) -> Result<(), anyhow::Error> {
+        if self.plain {
+            return self.send_frame(frame.encode_to_vec()).await;
+        }
         let d2d_msg = DeviceToDeviceMessage {
             sequence_number: Some(self.get_server_seq_inc().await),
             message: Some(frame.encode_to_vec()),
@@ -1758,6 +1789,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_connection_moves_without_losing_a_frame() {
+        let offer = UpgradePathInfo {
+            supports_client_introduction_ack: Some(true),
+            ..Default::default()
+        };
         let (old, phone_old) = pair().await;
         let (new, mut phone_new) = pair().await;
         let mut computer = side(old, 1, 3);
@@ -1792,7 +1827,7 @@ mod tests {
             receive(&mut phone).await
         };
         let computer = async {
-            let new = computer.introduce(new, true).await.unwrap();
+            let new = computer.introduce(new, &offer).await.unwrap();
             computer.switch_to(new).await.unwrap();
             assert_eq!(computer.deferred.len(), 1);
             // The numbers of the frames go on.
@@ -1801,6 +1836,27 @@ mod tests {
         };
         let (got, ()) = tokio::join!(phone, computer);
         assert_eq!(got, keep_alive());
+    }
+
+    #[tokio::test]
+    async fn frames_are_plain_only_where_the_receiver_said_so() {
+        let (ours, mut phone) = pair().await;
+        let mut computer = side(ours, 1, 3);
+        let data = keep_alive().encode_to_vec();
+        assert!(computer.plain_frame(&data).is_none());
+        computer.encrypt_and_send(&keep_alive()).await.unwrap();
+        let sent = read_frame(&mut phone).await.unwrap();
+        assert!(OfflineFrame::decode(&*sent).is_err());
+
+        computer.plain = true;
+        assert_eq!(computer.plain_frame(&data), Some(keep_alive()));
+        computer.encrypt_and_send(&keep_alive()).await.unwrap();
+        assert_eq!(read_frame(&mut phone).await.unwrap(), data);
+        // Whatever comes so can't move the connection.
+        let offer = event(EventType::UpgradePathAvailable).encode_to_vec();
+        assert!(computer.plain_frame(&offer).is_none());
+        // Nor is an encrypted one taken for it.
+        assert!(computer.plain_frame(&sent).is_none());
     }
 
     #[tokio::test]
