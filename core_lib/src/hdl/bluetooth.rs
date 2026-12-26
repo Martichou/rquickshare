@@ -8,7 +8,10 @@ use std::time::Duration;
 use anyhow::anyhow;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use bluer::adv::{Advertisement, AdvertisementHandle, SecondaryChannel};
+use bluer::agent::{Agent, ReqError};
 use bluer::rfcomm::{Profile, ProfileHandle, Role, Stream};
+use bluer::UuidExt;
 use bluer::{Adapter, AdapterEvent, Address, DiscoveryFilter, DiscoveryTransport, Session};
 use futures::StreamExt;
 use once_cell::sync::Lazy;
@@ -272,11 +275,113 @@ fn endpoint_name(endpoint_id: [u8; 4]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
+/// What a receiver advertises over Bluetooth LE.
+const LE_SERVICE: u16 = 0xFEF3;
+
+/// Says that the receiver is found by its Bluetooth name: senders that look over
+/// Bluetooth LE don't look for names before. The same for every device.
+const LE_FOUND_BY_NAME: &[u8] = b"QCAAABACAAADAAAAAAAAAAA";
+
+/// The endpoint, and the Bluetooth address to connect to.
+fn le_endpoint(endpoint_id: [u8; 4], address: Address, token: [u8; 2]) -> Vec<u8> {
+    let info = RemoteDeviceInfo {
+        name: device_name(),
+        device_type: DeviceType::Laptop,
+    }
+    .serialize();
+    let mut endpoint = vec![0x23];
+    endpoint.extend(SERVICE_HASH);
+    endpoint.extend(endpoint_id);
+    endpoint.push(info.len() as u8);
+    endpoint.extend(info);
+    endpoint.extend(address.0);
+    // No ultra-wideband address, nor WebRTC.
+    endpoint.extend([0, 0]);
+
+    // Version 2, of the connections too.
+    let mut data = vec![0x48];
+    data.extend(SERVICE_HASH);
+    data.extend((endpoint.len() as u32).to_be_bytes());
+    data.extend(endpoint);
+    data.extend(token);
+    data
+}
+
+/// Advertises the endpoint over Bluetooth LE, until the handles are dropped.
+async fn advertise_le(adapter: &Adapter, endpoint_id: [u8; 4]) -> Vec<AdvertisementHandle> {
+    let Ok(address) = adapter.address().await else {
+        return Vec::new();
+    };
+    let advertisement = |data: Vec<u8>, secondary_channel| Advertisement {
+        advertisement_type: bluer::adv::Type::Peripheral,
+        service_data: [(Uuid::from_u16(LE_SERVICE), data)].into(),
+        secondary_channel,
+        ..Default::default()
+    };
+    let token = rand::random();
+    let mut handles = Vec::new();
+    for (what, advertisement) in [
+        ("name", advertisement(LE_FOUND_BY_NAME.to_vec(), None)),
+        (
+            "endpoint",
+            // Too long without a second channel, which old adapters lack.
+            advertisement(
+                le_endpoint(endpoint_id, address, token),
+                Some(SecondaryChannel::OneM),
+            ),
+        ),
+    ] {
+        match adapter.advertise(advertisement).await {
+            Ok(handle) => handles.push(handle),
+            Err(e) => warn!("cannot advertise the {what} over Bluetooth LE: {e}"),
+        }
+    }
+    handles
+}
+
 /// Whether a Bluetooth name shows an endpoint, of any device.
 fn is_endpoint_name(name: &str) -> bool {
     URL_SAFE_NO_PAD
         .decode(name.trim_end_matches('='))
         .is_ok_and(|b| b.len() > HEADER && b[0] == 0x23 && b[5..8] == SERVICE_HASH)
+}
+
+/// Answers for the user while receiving: a device that isn't paired has to be let
+/// in before it can connect. Only to `SERVICE`, where the user is asked about
+/// each transfer, and without a pairing that lasts: the adapter isn't pairable.
+fn agent(adapter: &Adapter) -> Agent {
+    let adapter = adapter.clone();
+    Agent {
+        request_default: true,
+        request_authorization: Some(Box::new(move |request| {
+            let adapter = adapter.clone();
+            Box::pin(async move {
+                if adapter.is_pairable().await.unwrap_or(true) {
+                    warn!("{} not let in: it would stay paired", request.device);
+                    return Err(ReqError::Rejected);
+                }
+                info!("Letting {} connect", request.device);
+                Ok(())
+            })
+        })),
+        // A number to compare: nobody is asked here.
+        request_confirmation: Some(Box::new(|request| {
+            Box::pin(async move {
+                info!("{} asks to pair: declined", request.device);
+                Err(ReqError::Rejected)
+            })
+        })),
+        authorize_service: Some(Box::new(|request| {
+            Box::pin(async move {
+                if request.service == SERVICE {
+                    return Ok(());
+                }
+                warn!("{} not let to {}", request.device, request.service);
+                Err(ReqError::Rejected)
+            })
+        })),
+        ..Default::default()
+    }
 }
 
 /// Receives over Bluetooth.
@@ -335,12 +440,22 @@ impl BluetoothServer {
             adapter.is_discoverable().await?,
             adapter.discoverable_timeout().await?,
         );
+        let pairable = adapter.is_pairable().await?;
         let shown = async {
             adapter.set_alias(endpoint_name(self.endpoint_id)).await?;
             adapter.set_discoverable_timeout(0).await?;
             adapter.set_discoverable(true).await
         }
         .await;
+        let agent = session.register_agent(agent(&adapter)).await;
+        if let Err(e) = &agent {
+            warn!("only paired devices can connect over Bluetooth: {e}");
+        }
+        // After the agent, which turns it on.
+        if let Err(e) = adapter.set_pairable(false).await {
+            warn!("cannot turn pairing off: {e}");
+        }
+        let advertised = advertise_le(&adapter, self.endpoint_id).await;
         info!("receiving over Bluetooth");
 
         let mut transfers = JoinSet::new();
@@ -383,6 +498,8 @@ impl BluetoothServer {
                 }
             }
         };
+        drop((advertised, agent));
+        let _ = adapter.set_pairable(pairable).await;
         let _ = adapter.set_discoverable(discoverable).await;
         let _ = adapter.set_discoverable_timeout(timeout).await;
         if let Err(e) = adapter.set_alias(before.unwrap_or_default()).await {
@@ -449,6 +566,20 @@ mod tests {
         assert!(!is_endpoint_name("MyLaptop"));
         let found = parse_name(Address::any(), &name).unwrap();
         assert_eq!(found.name, Some(device_name()));
+    }
+
+    #[test]
+    fn the_le_endpoint_has_its_parts_in_place() {
+        let address = Address::new([1, 2, 3, 4, 5, 6]);
+        let data = le_endpoint(*b"AB12", address, [8, 9]);
+        assert_eq!(data[..4], [0x48, 0xfc, 0x9f, 0x5e]);
+        let len = u32::from_be_bytes(data[4..8].try_into().unwrap()) as usize;
+        assert_eq!(data.len(), 8 + len + 2);
+        let endpoint = &data[8..8 + len];
+        assert_eq!(endpoint[..8], *b"\x23\xfc\x9f\x5eAB12");
+        let info = 9 + endpoint[8] as usize;
+        assert_eq!(endpoint[info..], [1, 2, 3, 4, 5, 6, 0, 0]);
+        assert_eq!(data[8 + len..], [8, 9]);
     }
 
     #[test]
