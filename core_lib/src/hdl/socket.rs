@@ -2,7 +2,7 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
 #[cfg(all(feature = "experimental", target_os = "linux"))]
@@ -75,4 +75,13 @@ impl AsyncWrite for Socket {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         each!(self, stream => Pin::new(stream).poll_shutdown(cx))
     }
+}
+
+/// Writes a frame, after its length.
+pub(super) async fn write_frame(socket: &mut Socket, data: &[u8]) -> std::io::Result<()> {
+    let mut frame = Vec::with_capacity(data.len() + 4);
+    frame.extend((data.len() as u32).to_be_bytes());
+    frame.extend(data);
+    socket.write_all(&frame).await?;
+    socket.flush().await
 }

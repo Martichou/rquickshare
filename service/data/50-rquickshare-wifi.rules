@@ -1,9 +1,13 @@
 // Whoever sits at the computer may add the Wi-Fi interface of a Quick Share
-// transfer, and take it away again.
+// transfer, or open a network for one, and take them away again.
 polkit.addRule(function (action, subject) {
-    if (action.id === "org.freedesktop.systemd1.manage-units" &&
-        /^rquickshare-wifi@[A-Za-z0-9_]{1,15}\.service$/.test(action.lookup("unit")) &&
-        ["start", "stop"].indexOf(action.lookup("verb")) >= 0 &&
-        subject.local && subject.active)
+    if (action.id !== "org.freedesktop.systemd1.manage-units" ||
+        !subject.local || !subject.active ||
+        ["start", "stop"].indexOf(action.lookup("verb")) < 0)
+        return polkit.Result.NOT_HANDLED;
+    var unit = action.lookup("unit");
+    if (/^rquickshare-wifi@[A-Za-z0-9_]{1,15}\.service$/.test(unit) ||
+        unit === "rquickshare-hotspot@" + subject.user + ".service")
         return polkit.Result.YES;
+    return polkit.Result.NOT_HANDLED;
 });

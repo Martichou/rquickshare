@@ -14,13 +14,15 @@ use prost::Message;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
-use tokio::io::AsyncWriteExt;
 use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::broadcast::{Receiver, Sender};
 use ts_rs::TS;
 
 use super::info::{InternalFileInfo, TransferMetadata};
 use super::plain::skip_plain_frame;
+use super::socket::write_frame;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+use super::upgrade::{event, event_of, negotiation, read_frame, say_goodbye};
 use super::{InnerState, Socket, State, TextPayloadInfo};
 use crate::channel::{ChannelAction, ChannelDirection, ChannelMessage};
 use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::upgrade_path_info::Medium;
@@ -90,56 +92,6 @@ pub struct OutboundRequest {
     /// The receiver's Wi-Fi network, once the connection is there.
     #[cfg(all(feature = "experimental", target_os = "linux"))]
     hotspot: Option<super::hotspot::Hotspot>,
-}
-
-#[cfg(all(feature = "experimental", target_os = "linux"))]
-fn negotiation(frame: BandwidthUpgradeNegotiationFrame) -> OfflineFrame {
-    OfflineFrame {
-        version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
-        v1: Some(location_nearby_connections::V1Frame {
-            r#type: Some(
-                location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation
-                    .into(),
-            ),
-            bandwidth_upgrade_negotiation: Some(frame),
-            ..Default::default()
-        }),
-    }
-}
-
-#[cfg(all(feature = "experimental", target_os = "linux"))]
-fn event(event: EventType) -> OfflineFrame {
-    negotiation(BandwidthUpgradeNegotiationFrame {
-        event_type: Some(event.into()),
-        ..Default::default()
-    })
-}
-
-#[cfg(all(feature = "experimental", target_os = "linux"))]
-fn event_of(frame: &OfflineFrame) -> Option<EventType> {
-    let negotiation = frame.v1.as_ref()?.bandwidth_upgrade_negotiation.as_ref()?;
-    Some(negotiation.event_type())
-}
-
-async fn write_frame(socket: &mut Socket, data: &[u8]) -> std::io::Result<()> {
-    let mut frame = Vec::with_capacity(data.len() + 4);
-    frame.extend((data.len() as u32).to_be_bytes());
-    frame.extend(data);
-    socket.write_all(&frame).await?;
-    socket.flush().await
-}
-
-#[cfg(all(feature = "experimental", target_os = "linux"))]
-async fn read_frame(socket: &mut Socket) -> Result<Vec<u8>, anyhow::Error> {
-    let mut length = [0; 4];
-    stream_read_exact(socket, &mut length).await?;
-    let length = u32::from_be_bytes(length);
-    if length > SANE_FRAME_LENGTH as u32 {
-        return Err(anyhow!("Message length too big"));
-    }
-    let mut data = vec![0; length as usize];
-    stream_read_exact(socket, &mut data).await?;
-    Ok(data)
 }
 
 impl OutboundRequest {
@@ -712,18 +664,7 @@ impl OutboundRequest {
         tokio::time::timeout(UPGRADE_TIMEOUT, self.drain())
             .await
             .map_err(|_| anyhow!("The device did not follow to its Wi-Fi network"))??;
-        let goodbye = OfflineFrame {
-            version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
-            v1: Some(location_nearby_connections::V1Frame {
-                r#type: Some(
-                    location_nearby_connections::v1_frame::FrameType::Disconnection.into(),
-                ),
-                disconnection: Some(Default::default()),
-                ..Default::default()
-            }),
-        };
-        // It may have closed it already.
-        let _ = write_frame(&mut self.socket, &goodbye.encode_to_vec()).await;
+        say_goodbye(&mut self.socket).await;
         std::mem::swap(&mut self.socket, &mut socket);
         Ok(())
     }

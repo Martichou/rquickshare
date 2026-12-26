@@ -183,6 +183,19 @@ impl Service {
         }
     }
 
+    /// How a request's transfer comes if accepted, as `Route`: `network`;
+    /// `hotspot`, over a Wi-Fi network opened here beside the one in use, if
+    /// the sender takes it; `bluetooth`. A card has few channels: a program
+    /// that uses one more can free it before it accepts a `hotspot`.
+    async fn request_route(&self, id: u64) -> Result<&'static str, Error> {
+        match self.receiving.over_bluetooth(id) {
+            None => Err(Error::UnknownRequest(format!("No request {id} waits."))),
+            Some((false, _)) => Ok("network"),
+            Some((true, size)) if rqs_lib::hosts_for(size).await => Ok("hotspot"),
+            Some(_) => Ok("bluetooth"),
+        }
+    }
+
     /// Accepts or declines a request. It is declined by itself after 30 s.
     fn answer(&self, id: u64, accept: bool) -> Result<(), Error> {
         if self.receiving.answer(id, accept) {

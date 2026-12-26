@@ -1,0 +1,24 @@
+[Unit]
+Description=Wi-Fi Direct network for a Quick Share transfer to %i
+After=wpa_supplicant.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=@libdir@/rquickshare/hotspot open %i
+ExecStop=@libdir@/rquickshare/hotspot close %i
+ExecStopPost=@libdir@/rquickshare/hotspot close %i
+TimeoutStartSec=20
+
+RuntimeDirectory=rquickshare-hotspot
+RuntimeDirectoryMode=0711
+
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_KILL CAP_SETGID CAP_SETUID
+NoNewPrivileges=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/run
+ProtectKernelModules=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6 AF_PACKET

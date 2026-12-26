@@ -13,14 +13,24 @@ use sha2::{Digest, Sha256, Sha512};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::broadcast::{Receiver, Sender};
 
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+use super::host::{Host, Hosting};
 use super::plain::skip_plain_frame;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+use super::upgrade::{event, event_of, negotiation, say_goodbye};
 use super::{InnerState, Socket, State};
 use crate::channel::{ChannelAction, ChannelDirection, ChannelMessage};
 use crate::hdl::info::{InternalFileInfo, TransferMetadata};
 use crate::hdl::{TextPayloadInfo, TextPayloadType};
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
+    upgrade_path_info::Medium, EventType,
+};
 use crate::location_nearby_connections::payload_transfer_frame::{
     payload_header, PacketType, PayloadChunk, PayloadHeader,
 };
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+use crate::location_nearby_connections::BandwidthUpgradeNegotiationFrame;
 use crate::location_nearby_connections::{KeepAliveFrame, OfflineFrame, PayloadTransferFrame};
 use crate::securegcm::ukey2_alert::AlertType;
 use crate::securegcm::{
@@ -52,6 +62,25 @@ pub struct InboundRequest {
     receiver: Receiver<ChannelMessage>,
     /// Of what was offered and isn't kept.
     ignored_payloads: Vec<i64>,
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    upgrade: Upgrade,
+}
+
+/// Moving to a Wi-Fi network opened here.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+#[derive(Debug, Default)]
+struct Upgrade {
+    /// The sender's, and the media it takes.
+    endpoint_id: String,
+    media: Vec<Medium>,
+    events: Option<tokio::sync::mpsc::Receiver<Hosting>>,
+    /// Where to go on, once all that was sent here has been read.
+    next: Option<(Socket, Host)>,
+    /// The sender said that nothing more comes here, and that it knows the same.
+    last: bool,
+    safe: bool,
+    /// The network in use.
+    host: Option<Host>,
 }
 
 impl InboundRequest {
@@ -71,6 +100,8 @@ impl InboundRequest {
             sender,
             receiver,
             ignored_payloads: Vec::new(),
+            #[cfg(all(feature = "experimental", target_os = "linux"))]
+            upgrade: Upgrade::default(),
         }
     }
 
@@ -79,7 +110,23 @@ impl InboundRequest {
         let mut length_buf = [0u8; 4];
         let mut waiting = [0u8; 1];
 
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        let hosting = async {
+            match self.upgrade.events.as_mut() {
+                Some(events) => events.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        #[cfg(not(all(feature = "experimental", target_os = "linux")))]
+        let hosting = std::future::pending::<Option<()>>();
+
         tokio::select! {
+            event = hosting => {
+                #[cfg(all(feature = "experimental", target_os = "linux"))]
+                self.on_hosting(event).await?;
+                #[cfg(not(all(feature = "experimental", target_os = "linux")))]
+                let _ = event;
+            },
             i = self.receiver.recv() => {
                 match i {
                     Ok(channel_msg) => {
@@ -161,6 +208,17 @@ impl InboundRequest {
                 debug!("Handling State::Initial frame");
                 let frame = location_nearby_connections::OfflineFrame::decode(&*frame_data)?;
                 let rdi = self.process_connection_request(&frame)?;
+                #[cfg(all(feature = "experimental", target_os = "linux"))]
+                if let Some(request) = frame
+                    .v1
+                    .as_ref()
+                    .and_then(|v| v.connection_request.as_ref())
+                {
+                    self.upgrade.endpoint_id = request.endpoint_id().to_owned();
+                    let media = request.mediums.iter();
+                    self.upgrade.media = media.filter_map(|m| Medium::try_from(*m).ok()).collect();
+                    debug!("The sender takes {:?}", self.upgrade.media);
+                }
                 info!("RemoteDeviceInfo: {:?}", &rdi);
 
                 // Advance current state
@@ -707,8 +765,12 @@ impl InboundRequest {
                 trace!("Sending keepalive");
                 self.send_keepalive(true).await?;
             }
+            #[cfg(all(feature = "experimental", target_os = "linux"))]
+            location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation => {
+                self.on_negotiation(event_of(&offline)).await?;
+            }
             _ => {
-                error!("Unhandled offline frame encrypted: {:?}", offline);
+                debug!("Unhandled frame of type {:?}", v1_frame.r#type);
             }
         }
 
@@ -1065,7 +1127,107 @@ impl InboundRequest {
         )
         .await;
 
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        self.start_upgrade().await;
         Ok(())
+    }
+
+    /// Opens a Wi-Fi network for the rest of the transfer, which goes on
+    /// meanwhile.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    async fn start_upgrade(&mut self) {
+        let metadata = self.state.transfer_metadata.as_ref();
+        let size = metadata.map_or(0, |m| m.total_bytes);
+        if !self.socket.is_bluetooth()
+            || size < super::host::WORTH_IT
+            || !super::host::available().await
+        {
+            return;
+        }
+        let Some(medium) = super::host::medium(&self.upgrade.media) else {
+            info!(
+                "The sender takes no Wi-Fi network: {:?}",
+                self.upgrade.media
+            );
+            return;
+        };
+        let (sender, events) = tokio::sync::mpsc::channel(2);
+        self.upgrade.events = Some(events);
+        let endpoint_id = self.upgrade.endpoint_id.clone();
+        tokio::spawn(super::host::host(medium, endpoint_id, sender));
+    }
+
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    async fn on_hosting(&mut self, event_: Option<Hosting>) -> Result<(), anyhow::Error> {
+        match event_ {
+            Some(Hosting::Open(info)) => {
+                let offer = negotiation(BandwidthUpgradeNegotiationFrame {
+                    event_type: Some(EventType::UpgradePathAvailable.into()),
+                    upgrade_path_info: Some(info),
+                    ..Default::default()
+                });
+                self.encrypt_and_send(&offer).await
+            }
+            Some(Hosting::Joined(socket, host)) => {
+                self.upgrade.events = None;
+                self.upgrade.next = Some((socket, host));
+                self.encrypt_and_send(&event(EventType::LastWriteToPriorChannel))
+                    .await?;
+                // It may have said so before.
+                if self.upgrade.last {
+                    self.encrypt_and_send(&event(EventType::SafeToClosePriorChannel))
+                        .await?;
+                }
+                self.move_on().await;
+                Ok(())
+            }
+            Some(Hosting::Failed(e)) => {
+                info!("Staying on this connection: {e}");
+                self.upgrade.events = None;
+                Ok(())
+            }
+            None => {
+                self.upgrade.events = None;
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    async fn on_negotiation(&mut self, said: Option<EventType>) -> Result<(), anyhow::Error> {
+        match said {
+            Some(EventType::LastWriteToPriorChannel) => {
+                self.upgrade.last = true;
+                if self.upgrade.next.is_some() {
+                    self.encrypt_and_send(&event(EventType::SafeToClosePriorChannel))
+                        .await?;
+                }
+            }
+            Some(EventType::SafeToClosePriorChannel) => self.upgrade.safe = true,
+            Some(EventType::UpgradeFailure) => {
+                info!("Staying on this connection: the sender could not join");
+                // Closes the network.
+                self.upgrade.events = None;
+            }
+            other => debug!("Nothing to do for {other:?}"),
+        }
+        self.move_on().await;
+        Ok(())
+    }
+
+    /// Goes on with the next connection once nothing more comes on this one.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    async fn move_on(&mut self) {
+        if !(self.upgrade.last && self.upgrade.safe) {
+            return;
+        }
+        if let Some((socket, host)) = self.upgrade.next.take() {
+            let mut left = std::mem::replace(&mut self.socket, socket);
+            say_goodbye(&mut left).await;
+            self.upgrade.host = Some(host);
+            (self.upgrade.last, self.upgrade.safe) = (false, false);
+            info!("The transfer goes on over Wi-Fi");
+        }
     }
 
     async fn reject_transfer(

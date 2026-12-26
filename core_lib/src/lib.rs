@@ -117,6 +117,13 @@ pub async fn faster_route() -> FasterRoute {
     }
 }
 
+/// Whether a Wi-Fi network is opened here for a transfer of `size` bytes that
+/// comes over Bluetooth, if the sender takes it.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub async fn hosts_for(size: u64) -> bool {
+    size >= hdl::host::WORTH_IT && hdl::host::available().await
+}
+
 impl RQS {
     pub fn new(
         visibility: Visibility,

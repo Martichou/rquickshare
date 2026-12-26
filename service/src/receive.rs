@@ -63,6 +63,8 @@ struct Request {
     lib_id: String,
     to_lib: broadcast::Sender<ChannelMessage>,
     accepted: bool,
+    /// In bytes, all together.
+    size: u64,
 }
 
 impl Request {
@@ -207,6 +209,15 @@ impl Receiving {
         let _ = self.signals.send(Signal::VisibilityChanged);
     }
 
+    /// Whether request `id` came over Bluetooth, and its size. `None`: it isn't
+    /// there any more.
+    pub fn over_bluetooth(&self, id: u64) -> Option<(bool, u64)> {
+        let requests = self.requests.lock().unwrap();
+        let request = requests.get(&id)?;
+        let bluetooth = request.lib_id.starts_with(rqs_lib::BLUETOOTH_PREFIX);
+        Some((bluetooth, request.size))
+    }
+
     /// Answers request `id`. False if it isn't waiting any more.
     pub fn answer(&self, id: u64, accept: bool) -> bool {
         let mut requests = self.requests.lock().unwrap();
@@ -253,6 +264,7 @@ impl Receiving {
                     lib_id: message.id.clone(),
                     to_lib,
                     accepted: false,
+                    size: meta.total_bytes,
                 };
                 let mut requests = self.requests.lock().unwrap();
                 let waiting = requests.values().filter(|r| !r.accepted).count();

@@ -24,6 +24,9 @@ install:
 ifneq ($(SYSTEM),)
 	install -Dm644 data/rquickshare-wifi@.service $(DESTDIR)$(PREFIX)/lib/systemd/system/rquickshare-wifi@.service
 	install -Dm644 data/50-rquickshare-wifi.rules $(DESTDIR)$(PREFIX)/share/polkit-1/rules.d/50-rquickshare-wifi.rules
+	install -Dm755 data/rquickshare-hotspot.sh $(DESTDIR)$(PREFIX)/lib/rquickshare/hotspot
+	sed 's|@libdir@|$(PREFIX)/lib|' data/rquickshare-hotspot@.service.in > $(DESTDIR)$(PREFIX)/lib/systemd/system/rquickshare-hotspot@.service
+	install -Dm644 data/90-rquickshare.conf $(DESTDIR)$(PREFIX)/lib/NetworkManager/conf.d/90-rquickshare.conf
 endif
 
 uninstall:
@@ -32,6 +35,9 @@ uninstall:
 	rm -f $(DESTDIR)$(DBUSDIR)/$(NAME).service
 ifneq ($(SYSTEM),)
 	rm -f $(DESTDIR)$(PREFIX)/lib/systemd/system/rquickshare-wifi@.service
+	rm -f $(DESTDIR)$(PREFIX)/lib/systemd/system/rquickshare-hotspot@.service
+	rm -f $(DESTDIR)$(PREFIX)/lib/rquickshare/hotspot
+	rm -f $(DESTDIR)$(PREFIX)/lib/NetworkManager/conf.d/90-rquickshare.conf
 	rm -f $(DESTDIR)$(PREFIX)/share/polkit-1/rules.d/50-rquickshare-wifi.rules
 endif
 

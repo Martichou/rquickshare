@@ -21,6 +21,8 @@ mod bluetooth;
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 pub use bluetooth::*;
 #[cfg(all(feature = "experimental", target_os = "linux"))]
+pub(crate) mod host;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
 pub(crate) mod hotspot;
 mod inbound;
 pub use inbound::*;
@@ -34,6 +36,8 @@ mod outbound;
 pub use outbound::*;
 mod plain;
 mod socket;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+mod upgrade;
 pub use socket::Socket;
 
 #[allow(dead_code)]

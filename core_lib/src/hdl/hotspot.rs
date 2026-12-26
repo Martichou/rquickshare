@@ -94,7 +94,7 @@ async fn activate(
     Ok(())
 }
 
-async fn unit_job(bus: &Connection, method: &str, unit: &str) -> zbus::Result<()> {
+pub(super) async fn unit_job(bus: &Connection, method: &str, unit: &str) -> zbus::Result<()> {
     let manager = Proxy::new(bus, SYSTEMD, SYSTEMD_PATH, MANAGER).await?;
     manager.call_method(method, &(unit, "replace")).await?;
     Ok(())
@@ -107,13 +107,16 @@ async fn iw(arg: &str) -> std::io::Result<String> {
 
 /// Whether the unit is installed, and the card can be on two networks.
 async fn can_add_beside(bus: &Connection) -> bool {
+    unit_installed(bus, "rquickshare-wifi@.service").await
+        && iw("list").await.is_ok_and(|list| takes_two(&list))
+}
+
+pub(super) async fn unit_installed(bus: &Connection, unit: &str) -> bool {
     let installed = async {
         let manager = Proxy::new(bus, SYSTEMD, SYSTEMD_PATH, MANAGER).await?;
-        manager
-            .call_method("GetUnitFileState", &("rquickshare-wifi@.service",))
-            .await
+        manager.call_method("GetUnitFileState", &(unit,)).await
     };
-    installed.await.is_ok() && iw("list").await.is_ok_and(|list| takes_two(&list))
+    installed.await.is_ok()
 }
 
 /// Waits for a channel to be free: a program that used one, as for AirDrop, may
