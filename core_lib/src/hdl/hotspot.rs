@@ -27,7 +27,8 @@ const DEACTIVATED: u32 = 4;
 
 /// Finding the network, joining it, and getting an address.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(25);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const CONNECT_TRY: Duration = Duration::from_secs(3);
 
 /// The interface added beside one in use, by a unit of the system that whoever
 /// sits at the computer may start.
@@ -311,7 +312,7 @@ pub async fn join(
             .call(
                 "AddAndActivateConnection2",
                 &(
-                    settings(credentials),
+                    settings(credentials, gateway.is_ipv4()),
                     &hotspot.adapter.device,
                     ObjectPath::try_from("/")?,
                     options,
@@ -337,21 +338,34 @@ pub async fn join(
     .map_err(|_| anyhow!("joining the network took too long"))??;
 
     let address = SocketAddr::new(gateway, port);
-    let socket = if gateway.is_ipv4() {
-        TcpSocket::new_v4()?
-    } else {
-        TcpSocket::new_v6()?
-    };
-    // The address is what the other device says: only on its own network.
-    socket.bind_device(Some(hotspot.adapter.interface.as_bytes()))?;
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, socket.connect(address)).await??;
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, async {
+        loop {
+            let socket = if gateway.is_ipv4() {
+                TcpSocket::new_v4()?
+            } else {
+                TcpSocket::new_v6()?
+            };
+            // The address is what the other device says: only on its own
+            // network.
+            socket.bind_device(Some(hotspot.adapter.interface.as_bytes()))?;
+            // Again, soon: one from before all was set up would never get there.
+            match tokio::time::timeout(CONNECT_TRY, socket.connect(address)).await {
+                Ok(Ok(stream)) => return Ok::<_, std::io::Error>(stream),
+                Ok(Err(e)) => debug!("not reached yet: {e}"),
+                Err(_) => debug!("not reached yet"),
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("the device can't be reached on its Wi-Fi network"))??;
     info!("Connected over the other device's Wi-Fi network");
     Ok((stream, hotspot))
 }
 
 type Settings<'a> = HashMap<&'static str, HashMap<&'static str, Value<'a>>>;
 
-fn settings(credentials: &WifiHotspotCredentials) -> Settings<'_> {
+fn settings(credentials: &WifiHotspotCredentials, by_ipv4: bool) -> Settings<'_> {
     let mut wifi = HashMap::from([
         ("ssid", Value::from(credentials.ssid().as_bytes().to_vec())),
         ("mode", Value::from("infrastructure")),
@@ -376,6 +390,9 @@ fn settings(credentials: &WifiHotspotCredentials) -> Settings<'_> {
                 ("method", Value::from("auto")),
                 ("never-default", Value::from(true)),
                 ("ignore-auto-dns", Value::from(true)),
+                // Else it is active with an IPv6 address alone, too early to
+                // reach the other device.
+                ("may-fail", Value::from(!by_ipv4)),
             ]),
         ),
         (
@@ -418,6 +435,14 @@ mod tests {
             &LIST.replace("#channels <= 2", "#channels <= 1")
         ));
         assert!(!takes_two(""));
+    }
+
+    #[test]
+    fn the_address_the_device_is_reached_by_is_waited_for() {
+        let credentials = WifiHotspotCredentials::default();
+        let may_fail = |by_ipv4| settings(&credentials, by_ipv4)["ipv4"]["may-fail"].clone();
+        assert_eq!(may_fail(true), Value::from(false));
+        assert_eq!(may_fail(false), Value::from(true));
     }
 
     #[test]

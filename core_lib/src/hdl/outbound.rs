@@ -100,6 +100,9 @@ pub struct OutboundRequest {
     /// Or the one opened here: what happens there, and then the network.
     #[cfg(all(feature = "experimental", target_os = "linux"))]
     hosting: Option<tokio::sync::mpsc::Receiver<Hosting>>,
+    /// Whether the receiver has offered its own.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    offered: bool,
     #[cfg(all(feature = "experimental", target_os = "linux"))]
     host: Option<Host>,
 }
@@ -174,6 +177,8 @@ impl OutboundRequest {
             hotspot: None,
             #[cfg(all(feature = "experimental", target_os = "linux"))]
             hosting: None,
+            #[cfg(all(feature = "experimental", target_os = "linux"))]
+            offered: false,
             #[cfg(all(feature = "experimental", target_os = "linux"))]
             host: None,
         }
@@ -645,8 +650,13 @@ impl OutboundRequest {
                     .and_then(|n| n.upgrade_path_info.clone());
                 debug!("Negotiation: {:?}", event_of(&offline));
                 match (info, event_of(&offline)) {
-                    // Both at once would be in each other's way.
-                    (Some(info), _) if self.hosting.is_none() => self.upgrade(info).await?,
+                    (Some(info), _) => {
+                        // Instead of the one opened here, if any: both would be
+                        // in each other's way.
+                        self.hosting = None;
+                        self.offered = true;
+                        self.upgrade(info).await?;
+                    }
                     (_, Some(EventType::UpgradeFailure)) => {
                         info!("Staying on this connection: the receiver could not join");
                         // Closes the network.
@@ -1169,7 +1179,8 @@ impl OutboundRequest {
                         {
                             if offer_until.is_some_and(|until| until < Instant::now()) {
                                 offer_until = None;
-                                if self.socket.is_bluetooth() {
+                                // One that couldn't be joined is offered again.
+                                if self.socket.is_bluetooth() && !self.offered {
                                     self.start_hosting().await;
                                 }
                             }
