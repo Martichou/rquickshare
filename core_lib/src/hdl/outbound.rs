@@ -4,9 +4,12 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::Duration;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+use std::time::Instant;
 
 use anyhow::anyhow;
 use bytes::Bytes;
+use futures::FutureExt;
 use hmac::{Hmac, Mac};
 use p256::ecdh::diffie_hellman;
 use p256::elliptic_curve::sec1::ToEncodedPoint;
@@ -18,6 +21,8 @@ use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::broadcast::{Receiver, Sender};
 use ts_rs::TS;
 
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+use super::host::{Host, Hosting};
 use super::info::{InternalFileInfo, TransferMetadata};
 use super::plain::skip_plain_frame;
 use super::socket::write_frame;
@@ -92,6 +97,37 @@ pub struct OutboundRequest {
     /// The receiver's Wi-Fi network, once the connection is there.
     #[cfg(all(feature = "experimental", target_os = "linux"))]
     hotspot: Option<super::hotspot::Hotspot>,
+    /// Or the one opened here: what happens there, and then the network.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    hosting: Option<tokio::sync::mpsc::Receiver<Hosting>>,
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    host: Option<Host>,
+}
+
+/// How long the receiver has to offer its Wi-Fi network, before one is opened
+/// here.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+const OFFER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Whether the receiver takes its consent back.
+fn is_cancel(offline: &OfflineFrame) -> bool {
+    let transfer = offline
+        .v1
+        .as_ref()
+        .and_then(|v1| v1.payload_transfer.as_ref());
+    let Some(transfer) = transfer else {
+        return false;
+    };
+    let bytes = transfer
+        .payload_header
+        .as_ref()
+        .is_some_and(|header| header.r#type() == payload_header::PayloadType::Bytes);
+    let body = transfer.payload_chunk.as_ref().map(|chunk| chunk.body());
+    bytes
+        && body
+            .and_then(|body| sharing_nearby::Frame::decode(body).ok())
+            .and_then(|frame| frame.v1)
+            .is_some_and(|v1| v1.r#type() == sharing_nearby::v1_frame::FrameType::Cancel)
 }
 
 impl OutboundRequest {
@@ -136,6 +172,10 @@ impl OutboundRequest {
             deferred: VecDeque::new(),
             #[cfg(all(feature = "experimental", target_os = "linux"))]
             hotspot: None,
+            #[cfg(all(feature = "experimental", target_os = "linux"))]
+            hosting: None,
+            #[cfg(all(feature = "experimental", target_os = "linux"))]
+            host: None,
         }
     }
 
@@ -603,8 +643,16 @@ impl OutboundRequest {
                     .as_ref()
                     .filter(|n| n.event_type() == EventType::UpgradePathAvailable)
                     .and_then(|n| n.upgrade_path_info.clone());
-                if let Some(info) = info {
-                    self.upgrade(info).await?;
+                debug!("Negotiation: {:?}", event_of(&offline));
+                match (info, event_of(&offline)) {
+                    // Both at once would be in each other's way.
+                    (Some(info), _) if self.hosting.is_none() => self.upgrade(info).await?,
+                    (_, Some(EventType::UpgradeFailure)) => {
+                        info!("Staying on this connection: the receiver could not join");
+                        // Closes the network.
+                        self.hosting = None;
+                    }
+                    _ => {}
                 }
             }
             _ => {
@@ -613,6 +661,87 @@ impl OutboundRequest {
             }
         }
 
+        Ok(())
+    }
+
+    /// Handles what came while a file is sent. False once the receiver has
+    /// cancelled.
+    async fn hear(&mut self) -> Result<bool, anyhow::Error> {
+        let mut waiting = [0u8; 1];
+        while let Some(ready) = self.socket.peek(&mut waiting).now_or_never() {
+            ready?;
+            let mut length = [0u8; 4];
+            stream_read_exact(&mut self.socket, &mut length).await?;
+            let length = u32::from_be_bytes(length);
+            if length > SANE_FRAME_LENGTH as u32 {
+                return Err(anyhow!("Message length too big"));
+            }
+            let mut data = vec![0u8; length as usize];
+            stream_read_exact(&mut self.socket, &mut data).await?;
+            let smsg = match SecureMessage::decode(&*data) {
+                Ok(smsg) => smsg,
+                Err(e) => {
+                    skip_plain_frame(&data, e)?;
+                    continue;
+                }
+            };
+            let offline = self.decrypt(&smsg).await?;
+            if is_cancel(&offline) {
+                return Ok(false);
+            }
+            let kind = offline.v1.as_ref().map(|v1| v1.r#type());
+            if kind == Some(location_nearby_connections::v1_frame::FrameType::PayloadTransfer) {
+                // For after the files.
+                self.deferred.push_back(offline);
+            } else {
+                Box::pin(self.process_offline_frame(offline)).await?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Opens a Wi-Fi network for a transfer that is still on Bluetooth.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    async fn start_hosting(&mut self) {
+        let left = self.state.transferred_files.values();
+        let left: i64 = left.map(|f| f.total_size - f.bytes_transferred).sum();
+        if (left as u64) < super::host::WORTH_IT || !super::host::available().await {
+            return;
+        }
+        info!("The receiver offers no Wi-Fi network: opening one");
+        let (sender, events) = tokio::sync::mpsc::channel(2);
+        self.hosting = Some(events);
+        // Which of its media the receiver has isn't known, nor its id here.
+        tokio::spawn(super::host::host(Medium::WifiDirect, None, sender));
+    }
+
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    async fn on_hosting(&mut self) -> Result<(), anyhow::Error> {
+        let Some(events) = self.hosting.as_mut() else {
+            return Ok(());
+        };
+        match events.try_recv() {
+            Ok(Hosting::Open(info)) => {
+                let offer = negotiation(BandwidthUpgradeNegotiationFrame {
+                    event_type: Some(EventType::UpgradePathAvailable.into()),
+                    upgrade_path_info: Some(info),
+                    ..Default::default()
+                });
+                self.encrypt_and_send(&offer).await?;
+            }
+            Ok(Hosting::Joined(socket, host)) => {
+                self.hosting = None;
+                self.switch_to(socket).await?;
+                self.host = Some(host);
+                info!("The transfer goes on over Wi-Fi");
+            }
+            Ok(Hosting::Failed(e)) => {
+                info!("Staying on this connection: {e}");
+                self.hosting = None;
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => self.hosting = None,
+        }
         Ok(())
     }
 
@@ -961,6 +1090,10 @@ impl OutboundRequest {
                 info!("We are sending: {:?}", ids);
                 let mut ids_iter = ids.into_iter();
 
+                #[cfg(all(feature = "experimental", target_os = "linux"))]
+                let mut offer_until = (self.can_upgrade || self.socket.is_bluetooth())
+                    .then(|| Instant::now() + OFFER_TIMEOUT);
+
                 // Loop through all files
                 'send_all_files: loop {
                     let current = match ids_iter.next() {
@@ -1020,6 +1153,29 @@ impl OutboundRequest {
                             }
                         };
 
+                        if !self.hear().await? {
+                            info!("Transfer canceled");
+                            self.update_state(
+                                |e| {
+                                    e.state = State::Cancelled;
+                                },
+                                true,
+                            )
+                            .await;
+                            self.disconnection().await?;
+                            break 'send_all_files;
+                        }
+                        #[cfg(all(feature = "experimental", target_os = "linux"))]
+                        {
+                            if offer_until.is_some_and(|until| until < Instant::now()) {
+                                offer_until = None;
+                                if self.socket.is_bluetooth() {
+                                    self.start_hosting().await;
+                                }
+                            }
+                            self.on_hosting().await?;
+                        }
+
                         // Workaround to limit scope of the immutable borrow on self
                         let (curr_state, buffer, bytes_read) = {
                             let curr_state = match self.state.transferred_files.get(&current) {
@@ -1048,9 +1204,12 @@ impl OutboundRequest {
                                 break;
                             }
 
+                            // Bluetooth takes seconds for more, and what comes is heard
+                            // in between.
+                            let chunk = if self.socket.is_bluetooth() { 64 } else { 512 } * 1024;
                             // Only as much as was announced, even if the file grew.
                             let left = curr_state.total_size - curr_state.bytes_transferred;
-                            let mut buffer = vec![0u8; left.min(512 * 1024) as usize];
+                            let mut buffer = vec![0u8; left.min(chunk) as usize];
                             let bytes_read = curr_state.file.as_ref().unwrap().read(&mut buffer)?;
                             if bytes_read == 0 && left > 0 {
                                 return Err(anyhow!(
@@ -1642,5 +1801,51 @@ mod tests {
         computer.upgrade(UpgradePathInfo::default()).await.unwrap();
         let answer = receive(&mut phone).await;
         assert_eq!(event_of(&answer), Some(EventType::UpgradeFailure));
+    }
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use payload_header::PayloadType;
+    use sharing_nearby::v1_frame::FrameType;
+
+    use super::*;
+
+    fn offline(frame: FrameType, payload: PayloadType) -> OfflineFrame {
+        let frame = sharing_nearby::Frame {
+            version: Some(sharing_nearby::frame::Version::V1.into()),
+            v1: Some(sharing_nearby::V1Frame {
+                r#type: Some(frame.into()),
+                ..Default::default()
+            }),
+        };
+        OfflineFrame {
+            v1: Some(location_nearby_connections::V1Frame {
+                payload_transfer: Some(PayloadTransferFrame {
+                    payload_header: Some(PayloadHeader {
+                        r#type: Some(payload.into()),
+                        ..Default::default()
+                    }),
+                    payload_chunk: Some(PayloadChunk {
+                        body: Some(frame.encode_to_vec()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_cancel_is_told_from_the_rest() {
+        assert!(is_cancel(&offline(FrameType::Cancel, PayloadType::Bytes)));
+        assert!(!is_cancel(&offline(
+            FrameType::Response,
+            PayloadType::Bytes
+        )));
+        assert!(!is_cancel(&offline(FrameType::Cancel, PayloadType::File)));
+        assert!(!is_cancel(&OfflineFrame::default()));
     }
 }

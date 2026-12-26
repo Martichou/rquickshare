@@ -1154,7 +1154,7 @@ impl InboundRequest {
         let (sender, events) = tokio::sync::mpsc::channel(2);
         self.upgrade.events = Some(events);
         let endpoint_id = self.upgrade.endpoint_id.clone();
-        tokio::spawn(super::host::host(medium, endpoint_id, sender));
+        tokio::spawn(super::host::host(medium, Some(endpoint_id), sender));
     }
 
     #[cfg(all(feature = "experimental", target_os = "linux"))]

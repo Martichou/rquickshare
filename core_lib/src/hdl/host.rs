@@ -134,11 +134,11 @@ impl Network {
     }
 }
 
-/// Opens the network, and waits there for the device `endpoint_id`. Ends when
-/// `events` is dropped.
-pub async fn host(medium: Medium, endpoint_id: String, events: mpsc::Sender<Hosting>) {
+/// Opens the network, and waits there for the device `endpoint_id`, or for any
+/// if that isn't known. Ends when `events` is dropped.
+pub async fn host(medium: Medium, endpoint_id: Option<String>, events: mpsc::Sender<Hosting>) {
     let run = async {
-        if let Err(e) = serve(medium, &endpoint_id, &events).await {
+        if let Err(e) = serve(medium, endpoint_id.as_deref(), &events).await {
             let _ = events.send(Hosting::Failed(e)).await;
         }
     };
@@ -150,7 +150,7 @@ pub async fn host(medium: Medium, endpoint_id: String, events: mpsc::Sender<Host
 
 async fn serve(
     medium: Medium,
-    endpoint_id: &str,
+    endpoint_id: Option<&str>,
     events: &mpsc::Sender<Hosting>,
 ) -> Result<(), anyhow::Error> {
     let user = std::env::var("USER")?;
@@ -200,7 +200,10 @@ async fn serve(
 
 /// Hears whose connection it is, which isn't encrypted. Only that device can go
 /// on with it: what follows is, with the keys it has.
-async fn introduced(mut socket: Socket, endpoint_id: &str) -> Result<Socket, anyhow::Error> {
+async fn introduced(
+    mut socket: Socket,
+    endpoint_id: Option<&str>,
+) -> Result<Socket, anyhow::Error> {
     tokio::time::timeout(INTRODUCTION_TIMEOUT, async {
         let frame = OfflineFrame::decode(&*read_frame(&mut socket).await?)?;
         if event_of(&frame) != Some(EventType::ClientIntroduction) {
@@ -208,7 +211,7 @@ async fn introduced(mut socket: Socket, endpoint_id: &str) -> Result<Socket, any
         }
         let negotiation = frame.v1.and_then(|v1| v1.bandwidth_upgrade_negotiation);
         let introduction = negotiation.and_then(|n| n.client_introduction);
-        if introduction.is_none_or(|i| i.endpoint_id() != endpoint_id) {
+        if introduction.is_none_or(|i| endpoint_id.is_some_and(|id| i.endpoint_id() != id)) {
             return Err(anyhow!("another device"));
         }
         let ack = event(EventType::ClientIntroductionAck).encode_to_vec();
@@ -267,7 +270,7 @@ mod tests {
                 Ok::<_, anyhow::Error>(event_of(&answer))
             });
             let (stream, _) = listener.accept().await.unwrap();
-            let socket = introduced(stream.into(), "ABCD").await;
+            let socket = introduced(stream.into(), Some("ABCD")).await;
             assert_eq!(socket.is_ok(), let_in);
             drop(socket);
             let answer = sender.await.unwrap().ok().flatten();
