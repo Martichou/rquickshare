@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast::Sender;
@@ -5,12 +7,15 @@ use tokio::sync::mpsc::Receiver;
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 
-use crate::channel::{ChannelDirection, ChannelMessage};
+use crate::channel::{ChannelDirection, ChannelMessage, TransferType};
 use crate::errors::AppError;
 use crate::hdl::{InboundRequest, OutboundPayload, OutboundRequest, State};
 use crate::utils::RemoteDeviceInfo;
 
 const INNER_NAME: &str = "TcpServer";
+
+/// How long a device has to accept the connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Deserialize, Serialize, TS)]
 #[ts(export)]
@@ -56,9 +61,23 @@ impl TcpServer {
                 }
                 Some(i) = self.connect_receiver.recv() => {
                     info!("{INNER_NAME}: connect_receiver: got {:?}", i);
-                    if let Err(e) = self.connect(cctk, i).await {
-                        error!("{INNER_NAME}: error sending: {}", e.to_string());
-                    }
+                    // In a task of its own: a transfer must not hold back the
+                    // others, nor what is being received.
+                    let (endpoint_id, sender) = (self.endpoint_id, self.sender.clone());
+                    tokio::spawn(async move {
+                        let id = i.id.clone();
+                        if let Err(e) = Self::connect(endpoint_id, sender.clone(), cctk, i).await {
+                            error!("{INNER_NAME}: error sending: {e}");
+                            // Nothing else says that the transfer is over.
+                            let _ = sender.send(ChannelMessage {
+                                id,
+                                direction: ChannelDirection::LibToFront,
+                                rtype: Some(TransferType::Outbound),
+                                state: Some(State::Disconnected),
+                                ..Default::default()
+                            });
+                        }
+                    });
                 }
                 r = self.tcp_listener.accept() => {
                     match r {
@@ -108,16 +127,20 @@ impl TcpServer {
         Ok(())
     }
 
-    /// To be called inside a separate task if we want to handle concurrency
-    pub async fn connect(&self, ctk: CancellationToken, si: SendInfo) -> Result<(), anyhow::Error> {
+    async fn connect(
+        endpoint_id: [u8; 4],
+        sender: Sender<ChannelMessage>,
+        ctk: CancellationToken,
+        si: SendInfo,
+    ) -> Result<(), anyhow::Error> {
         debug!("{INNER_NAME}: Connecting to: {}", si.addr);
-        let socket = TcpStream::connect(si.addr.clone()).await?;
+        let socket = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&si.addr)).await??;
 
         let mut or = OutboundRequest::new(
-            self.endpoint_id,
+            endpoint_id,
             socket,
             si.id,
-            self.sender.clone(),
+            sender,
             si.ob,
             RemoteDeviceInfo {
                 device_type: crate::DeviceType::Unknown,
@@ -141,20 +164,14 @@ impl TcpServer {
                         match e.downcast_ref() {
                             Some(AppError::NotAnError) => break,
                             None => {
-                                if or.state.state == State::Initial {
+                                if matches!(
+                                    or.state.state,
+                                    State::Finished | State::Cancelled | State::Rejected
+                                ) {
+                                    debug!("{INNER_NAME}: closed after {:?}: {e}", or.state.state);
                                     break;
                                 }
-
-                                if or.state.state != State::Finished && or.state.state != State::Cancelled {
-                                    let _ = self.sender.clone().send(ChannelMessage {
-                                        id: si.addr,
-                                        direction: ChannelDirection::LibToFront,
-                                        state: Some(State::Disconnected),
-                                        ..Default::default()
-                                    });
-                                }
-                                error!("{INNER_NAME}: error while handling client: {e} ({:?})", or.state.state);
-                                break;
+                                return Err(e);
                             }
                         }
                     }
