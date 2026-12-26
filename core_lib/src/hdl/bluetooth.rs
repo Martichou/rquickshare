@@ -3,6 +3,7 @@
 //! RFCOMM, with the same frames as over TCP.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -10,14 +11,14 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use bluer::adv::{Advertisement, AdvertisementHandle, SecondaryChannel};
 use bluer::agent::{Agent, ReqError};
-use bluer::rfcomm::{Profile, ProfileHandle, Role, Stream};
+use bluer::rfcomm::{ConnectRequest, Profile, ProfileHandle, Stream};
 use bluer::UuidExt;
 use bluer::{Adapter, AdapterEvent, Address, DiscoveryFilter, DiscoveryTransport, Session};
 use futures::StreamExt;
 use once_cell::sync::Lazy;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use uuid::Uuid;
 
 use super::EndpointInfo;
@@ -66,11 +67,109 @@ async fn when(connections: &mut watch::Receiver<usize>, is: fn(&usize) -> bool) 
     let _ = connections.wait_for(is).await;
 }
 
+/// The service, registered with BlueZ. It takes a service once only, so this is
+/// shared by all that connect or are connected to, and lasts as long as they do.
+struct Registration {
+    session: Session,
+    routes: Arc<Mutex<Routes>>,
+    _stop: DropGuard,
+}
+
+/// Where new connections go. The others are turned away.
+#[derive(Default)]
+struct Routes {
+    /// Those asked for here.
+    expected: HashMap<Address, oneshot::Sender<Stream>>,
+    /// The server, while there is one.
+    server: Option<mpsc::UnboundedSender<ConnectRequest>>,
+    /// Bluetooth went away: another registration is needed.
+    gone: bool,
+}
+
+static REGISTRATION: Lazy<tokio::sync::Mutex<Weak<Registration>>> = Lazy::new(Default::default);
+
+impl Registration {
+    async fn get() -> Result<Arc<Self>, anyhow::Error> {
+        let mut current = REGISTRATION.lock().await;
+        if let Some(registration) = current.upgrade() {
+            if !registration.routes.lock().unwrap().gone {
+                return Ok(registration);
+            }
+        }
+        let session = Session::new().await?;
+        // The last one may be on its way out.
+        let mut tries = 0;
+        let profile = loop {
+            let profile = Profile {
+                uuid: SERVICE,
+                name: Some("NearbySharing".into()),
+                // Any that is free, for the server.
+                channel: Some(0),
+                // As the service is open to any device nearby: the user is
+                // asked about each transfer. The frames are encrypted by
+                // themselves.
+                require_authentication: Some(false),
+                require_authorization: Some(false),
+                auto_connect: Some(false),
+                ..Default::default()
+            };
+            match session.register_profile(profile).await {
+                Ok(profile) => break profile,
+                Err(e) if tries == 10 => return Err(e.into()),
+                Err(_) => tries += 1,
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let routes = Arc::new(Mutex::new(Routes::default()));
+        let stop = CancellationToken::new();
+        tokio::spawn(route(profile, routes.clone(), stop.clone()));
+        let registration = Arc::new(Self {
+            session,
+            routes,
+            _stop: stop.drop_guard(),
+        });
+        *current = Arc::downgrade(&registration);
+        Ok(registration)
+    }
+}
+
+async fn route(mut profile: ProfileHandle, routes: Arc<Mutex<Routes>>, stop: CancellationToken) {
+    loop {
+        let request = tokio::select! {
+            () = stop.cancelled() => return,
+            request = profile.next() => request,
+        };
+        let mut routes = routes.lock().unwrap();
+        let Some(request) = request else {
+            // Whoever waits hears of it.
+            *routes = Routes {
+                gone: true,
+                ..Default::default()
+            };
+            return;
+        };
+        let expected = routes.expected.remove(&request.device());
+        // One given up isn't expected any more.
+        if let Some(expected) = expected.filter(|sender| !sender.is_closed()) {
+            match request.accept() {
+                Ok(stream) => drop(expected.send(stream)),
+                Err(e) => warn!("cannot accept a connection over Bluetooth: {e}"),
+            }
+        } else if let Some(server) = &routes.server {
+            if let Err(e) = server.send(request) {
+                e.0.reject(bluer::rfcomm::ReqError::Rejected);
+            }
+        } else {
+            request.reject(bluer::rfcomm::ReqError::Rejected);
+        }
+    }
+}
+
 /// A connection, which ends when this is dropped.
 pub struct BluetoothSocket {
     pub(super) stream: Stream,
-    /// For a connection made here: BlueZ closes it with the profile.
-    _profile: Option<ProfileHandle>,
+    /// BlueZ closes it with the profile.
+    _registration: Arc<Registration>,
     _connecting: Connecting,
 }
 
@@ -93,20 +192,18 @@ impl BluetoothSocket {
     pub async fn connect(address: &str) -> Result<Self, anyhow::Error> {
         let connecting = Connecting::new();
         let address: Address = address.parse()?;
-        let session = Session::new().await?;
-        let device = adapter(&session).await?.device(address)?;
-        let mut profile = session
-            .register_profile(Profile {
-                uuid: SERVICE,
-                role: Some(Role::Client),
-                // As the service is open to any device nearby. The frames are
-                // encrypted by themselves.
-                require_authentication: Some(false),
-                require_authorization: Some(false),
-                auto_connect: Some(false),
-                ..Default::default()
-            })
-            .await?;
+        let registration = Registration::get().await?;
+        let device = adapter(&registration.session).await?.device(address)?;
+        let (sender, mut stream) = oneshot::channel();
+        {
+            let mut routes = registration.routes.lock().unwrap();
+            // Of one given up.
+            routes.expected.retain(|_, sender| !sender.is_closed());
+            if routes.expected.contains_key(&address) {
+                return Err(anyhow!("Already connecting to the device"));
+            }
+            routes.expected.insert(address, sender);
+        }
         let stream = tokio::time::timeout(CONNECT_TIMEOUT, async {
             let connect = device.connect_profile(&SERVICE);
             tokio::pin!(connect);
@@ -117,12 +214,8 @@ impl BluetoothSocket {
                         result?;
                         connected = true;
                     }
-                    request = profile.next() => match request {
-                        Some(request) if request.device() == address => {
-                            return Ok::<_, anyhow::Error>(request.accept()?);
-                        }
-                        Some(request) => request.reject(bluer::rfcomm::ReqError::Rejected),
-                        None => return Err(anyhow!("Bluetooth went away")),
+                    stream = &mut stream => {
+                        return stream.map_err(|_| anyhow!("Bluetooth went away"));
                     }
                 }
             }
@@ -132,7 +225,7 @@ impl BluetoothSocket {
         info!("Connected over Bluetooth to {address}");
         Ok(Self {
             stream,
-            _profile: Some(profile),
+            _registration: registration,
             _connecting: connecting,
         })
     }
@@ -418,21 +511,11 @@ impl BluetoothServer {
     }
 
     async fn serve(&self, ctk: &CancellationToken) -> Result<(), anyhow::Error> {
-        let session = Session::new().await?;
-        let adapter = adapter(&session).await?;
-        let mut profile = session
-            .register_profile(Profile {
-                uuid: SERVICE,
-                name: Some("NearbySharing".into()),
-                role: Some(Role::Server),
-                // Any that is free.
-                channel: Some(0),
-                // As for connecting: the user is asked about each transfer.
-                require_authentication: Some(false),
-                require_authorization: Some(false),
-                ..Default::default()
-            })
-            .await?;
+        let registration = Registration::get().await?;
+        let session = &registration.session;
+        let adapter = adapter(session).await?;
+        let (sender, mut requests) = mpsc::unbounded_channel();
+        registration.routes.lock().unwrap().server = Some(sender);
         // One left behind by a crash isn't a name to go back to: an empty one
         // is the computer's own.
         let before = Some(adapter.alias().await?).filter(|name| !is_endpoint_name(name));
@@ -472,7 +555,7 @@ impl BluetoothServer {
                     }
                 }
                 Some(_) = transfers.join_next() => {}
-                request = profile.next() => {
+                request = requests.recv() => {
                     let Some(request) = request else {
                         break Err(anyhow!("Bluetooth went away"));
                     };
@@ -487,7 +570,7 @@ impl BluetoothServer {
                     info!("Connection over Bluetooth from {id}");
                     let socket = BluetoothSocket {
                         stream,
-                        _profile: None,
+                        _registration: registration.clone(),
                         _connecting: Connecting::new(),
                     };
                     transfers.spawn(crate::manager::receive(
@@ -505,19 +588,9 @@ impl BluetoothServer {
         if let Err(e) = adapter.set_alias(before.unwrap_or_default()).await {
             warn!("cannot set the Bluetooth name back: {e}");
         }
-        // The transfers go on, and BlueZ would close them with the profile.
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    done = transfers.join_next() => if done.is_none() {
-                        break;
-                    },
-                    Some(request) = profile.next() => {
-                        request.reject(bluer::rfcomm::ReqError::Rejected);
-                    }
-                }
-            }
-        });
+        registration.routes.lock().unwrap().server = None;
+        // The transfers go on.
+        transfers.detach_all();
         result
     }
 }
