@@ -3,6 +3,7 @@
 //! RFCOMM, with the same frames as over TCP.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -477,6 +478,18 @@ fn agent(adapter: &Adapter) -> Agent {
     }
 }
 
+/// Sets something, again while the adapter is busy with a change.
+async fn settled<F: Future<Output = bluer::Result<()>>>(set: impl Fn() -> F) -> bluer::Result<()> {
+    let mut tries = 0;
+    loop {
+        match set().await {
+            Err(_) if tries < 15 => tries += 1,
+            result => return result,
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// Receives over Bluetooth.
 pub struct BluetoothServer {
     endpoint_id: [u8; 4],
@@ -525,9 +538,9 @@ impl BluetoothServer {
         );
         let pairable = adapter.is_pairable().await?;
         let shown = async {
-            adapter.set_alias(endpoint_name(self.endpoint_id)).await?;
-            adapter.set_discoverable_timeout(0).await?;
-            adapter.set_discoverable(true).await
+            settled(|| adapter.set_alias(endpoint_name(self.endpoint_id))).await?;
+            settled(|| adapter.set_discoverable_timeout(0)).await?;
+            settled(|| adapter.set_discoverable(true)).await
         }
         .await;
         let agent = session.register_agent(agent(&adapter)).await;
@@ -535,7 +548,7 @@ impl BluetoothServer {
             warn!("only paired devices can connect over Bluetooth: {e}");
         }
         // After the agent, which turns it on.
-        if let Err(e) = adapter.set_pairable(false).await {
+        if let Err(e) = settled(|| adapter.set_pairable(false)).await {
             warn!("cannot turn pairing off: {e}");
         }
         let advertised = advertise_le(&adapter, self.endpoint_id).await;
@@ -582,10 +595,11 @@ impl BluetoothServer {
             }
         };
         drop((advertised, agent));
-        let _ = adapter.set_pairable(pairable).await;
-        let _ = adapter.set_discoverable(discoverable).await;
-        let _ = adapter.set_discoverable_timeout(timeout).await;
-        if let Err(e) = adapter.set_alias(before.unwrap_or_default()).await {
+        let _ = settled(|| adapter.set_pairable(pairable)).await;
+        let _ = settled(|| adapter.set_discoverable(discoverable)).await;
+        let _ = settled(|| adapter.set_discoverable_timeout(timeout)).await;
+        let before = before.unwrap_or_default();
+        if let Err(e) = settled(|| adapter.set_alias(before.clone())).await {
             warn!("cannot set the Bluetooth name back: {e}");
         }
         registration.routes.lock().unwrap().server = None;
