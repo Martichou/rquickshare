@@ -118,12 +118,18 @@ impl MDnsDiscovery {
                                 _ => {}
                             }
                         },
-                        Err(err) => error!("MDnsDiscovery: error: {}", err),
+                        Err(err) => {
+                            // The daemon is gone: every other call would fail too.
+                            error!("MDnsDiscovery: error: {}", err);
+                            break;
+                        }
                     }
                 }
             }
         }
 
+        // Its thread outlives it otherwise.
+        let _ = self.daemon.shutdown();
         Ok(())
     }
 }

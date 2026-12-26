@@ -75,6 +75,7 @@ impl InboundRequest {
     pub async fn handle(&mut self) -> Result<(), anyhow::Error> {
         // Buffer for the 4-byte length
         let mut length_buf = [0u8; 4];
+        let mut waiting = [0u8; 1];
 
         tokio::select! {
             i = self.receiver.recv() => {
@@ -126,8 +127,11 @@ impl InboundRequest {
                     }
                 }
             },
-            h = stream_read_exact(&mut self.socket, &mut length_buf) => {
-                h?;
+            // Only waits here: a read dropped halfway, when a message comes on
+            // the channel, would lose the bytes it had already taken.
+            r = self.socket.peek(&mut waiting) => {
+                r?;
+                stream_read_exact(&mut self.socket, &mut length_buf).await?;
 
                 self._handle(length_buf).await?
             }
@@ -823,6 +827,7 @@ impl InboundRequest {
         if !introduction.file_metadata.is_empty() && introduction.text_metadata.is_empty() {
             trace!("process_introduction: handling file_metadata");
             let mut files_name = Vec::with_capacity(introduction.file_metadata.len());
+            let mut sizes = Vec::with_capacity(introduction.file_metadata.len());
             let mut total_bytes: u64 = 0;
 
             for file in &introduction.file_metadata {
@@ -855,7 +860,9 @@ impl InboundRequest {
                     total_size: file.size(),
                     file: None,
                 };
-                total_bytes += info.total_size as u64;
+                let size = info.total_size as u64;
+                total_bytes += size;
+                sizes.push(size);
                 self.state.transferred_files.insert(file.payload_id(), info);
                 files_name.push(file.name().to_owned());
             }
@@ -870,6 +877,7 @@ impl InboundRequest {
                 ),
                 source: self.state.remote_device_info.clone(),
                 files: Some(files_name),
+                sizes: Some(sizes),
                 pin_code: self.state.pin_code.clone(),
                 text_description: None,
                 total_bytes,
@@ -896,6 +904,7 @@ impl InboundRequest {
                         source: self.state.remote_device_info.clone(),
                         files: None,
                         pin_code: self.state.pin_code.clone(),
+                        text_type: Some(TextPayloadType::Url),
                         text_description: meta.text_title.clone(),
                         ..Default::default()
                     };
@@ -919,6 +928,7 @@ impl InboundRequest {
                         source: self.state.remote_device_info.clone(),
                         files: None,
                         pin_code: self.state.pin_code.clone(),
+                        text_type: Some(TextPayloadType::Text),
                         text_description: meta.text_title.clone(),
                         ..Default::default()
                     };
@@ -951,6 +961,7 @@ impl InboundRequest {
                 source: self.state.remote_device_info.clone(),
                 files: None,
                 pin_code: self.state.pin_code.clone(),
+                text_type: Some(TextPayloadType::Wifi),
                 text_description: meta.ssid.clone(),
                 ..Default::default()
             };
@@ -998,8 +1009,19 @@ impl InboundRequest {
         }
     }
 
+    /// Removes the files of a transfer that ended before they were complete.
+    pub fn remove_incomplete_files(&mut self) {
+        for (_, info) in self.state.transferred_files.drain() {
+            if info.file.is_some() {
+                info!("Removing incomplete file: {:?}", info.file_url);
+                let _ = std::fs::remove_file(&info.file_url);
+            }
+        }
+    }
+
     async fn accept_transfer(&mut self) -> Result<(), anyhow::Error> {
         let ids: Vec<i64> = self.state.transferred_files.keys().cloned().collect();
+        let mut paths = Vec::with_capacity(ids.len());
 
         for id in ids {
             let mfi = self.state.transferred_files.get_mut(&id).unwrap();
@@ -1007,6 +1029,12 @@ impl InboundRequest {
             let file = File::create(&mfi.file_url)?;
             info!("Created file: {:?}", &file);
             mfi.file = Some(file);
+            paths.push(mfi.file_url.to_string_lossy().into_owned());
+        }
+        if let Some(tmd) = self.state.transfer_metadata.as_mut() {
+            if !paths.is_empty() {
+                tmd.paths = Some(paths);
+            }
         }
 
         let frame = sharing_nearby::Frame {
@@ -1081,7 +1109,8 @@ impl InboundRequest {
         }
 
         let encoded_point = EncodedPoint::from_bytes(bytes)?;
-        let peer_key = PublicKey::from_encoded_point(&encoded_point).unwrap();
+        let peer_key = Option::<PublicKey>::from(PublicKey::from_encoded_point(&encoded_point))
+            .ok_or_else(|| anyhow!("Invalid public key"))?;
         let priv_key = self.state.private_key.as_ref().unwrap();
 
         let dhs = diffie_hellman(priv_key.to_nonzero_scalar(), peer_key.as_affine());

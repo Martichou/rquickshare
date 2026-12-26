@@ -127,6 +127,7 @@ impl MDnsServer {
         if let Ok(event) = receiver.recv() {
             info!("MDnsServer: service unregistered: {:?}", &event);
         }
+        let _ = self.daemon.shutdown();
 
         Ok(())
     }

@@ -14,6 +14,9 @@ use crate::utils::RemoteDeviceInfo;
 
 const INNER_NAME: &str = "TcpServer";
 
+/// How long a sender may stay silent.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// How long a device has to accept the connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -90,7 +93,17 @@ impl TcpServer {
                                 let mut ir = InboundRequest::new(socket, remote_addr.to_string(), csender);
 
                                 loop {
-                                    match ir.handle().await {
+                                    // A device that went away without a word would
+                                    // otherwise be waited for forever. While the user
+                                    // is asked, the sender decides how long it waits.
+                                    let handled = if ir.state.state == State::WaitingForUserConsent {
+                                        ir.handle().await
+                                    } else {
+                                        tokio::time::timeout(IDLE_TIMEOUT, ir.handle())
+                                            .await
+                                            .unwrap_or_else(|e| Err(e.into()))
+                                    };
+                                    match handled {
                                         Ok(_) => {},
                                         Err(e) => match e.downcast_ref() {
                                             Some(AppError::NotAnError) => break,
@@ -103,6 +116,7 @@ impl TcpServer {
                                                     let _ = esender.send(ChannelMessage {
                                                         id: remote_addr.to_string(),
                                                         direction: ChannelDirection::LibToFront,
+                                                        rtype: Some(TransferType::Inbound),
                                                         state: Some(State::Disconnected),
                                                         ..Default::default()
                                                     });
@@ -113,6 +127,7 @@ impl TcpServer {
                                         },
                                     }
                                 }
+                                ir.remove_incomplete_files();
                             });
                         },
                         Err(err) => {
@@ -127,7 +142,10 @@ impl TcpServer {
         Ok(())
     }
 
-    async fn connect(
+    /// Sends `si`, and returns once the transfer is over. Its progress and its
+    /// outcome go to `sender`, but for a failure, which is returned. It needs no
+    /// running server.
+    pub async fn connect(
         endpoint_id: [u8; 4],
         sender: Sender<ChannelMessage>,
         ctk: CancellationToken,

@@ -115,6 +115,7 @@ impl OutboundRequest {
     pub async fn handle(&mut self) -> Result<(), anyhow::Error> {
         // Buffer for the 4-byte length
         let mut length_buf = [0u8; 4];
+        let mut waiting = [0u8; 1];
 
         tokio::select! {
             i = self.receiver.recv() => {
@@ -151,8 +152,11 @@ impl OutboundRequest {
                     }
                 }
             },
-            h = stream_read_exact(&mut self.socket, &mut length_buf) => {
-                h?;
+            // Only waits here: a read dropped halfway, when a message comes on
+            // the channel, would lose the bytes it had already taken.
+            r = self.socket.peek(&mut waiting) => {
+                r?;
+                stream_read_exact(&mut self.socket, &mut length_buf).await?;
 
                 self._handle(length_buf).await?
             }
